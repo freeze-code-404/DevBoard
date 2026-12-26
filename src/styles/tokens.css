@@ -1,0 +1,172 @@
+/* DevBoard IDE Design System — Design Tokens
+ * Obsidian Dark (default) & Nordic Light themes.
+ * Strictly inspired by Zed, Linear, Raycast & VS Code Dark Modern.
+ * Zero purple-on-dark, zero glowing borders, zero grid overlays.
+ */
+
+:root,
+[data-theme="dark"] {
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+
+  /* 4-tier neutral surface elevation */
+  --bg-chrome: #0d1015;
+  --bg-sidebar: #11151c;
+  --bg-canvas: #151921;
+  --bg-surface: #1b202b;
+  --bg-elevated: #222836;
+  --bg-input: #0f1319;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(59, 158, 255, 0.12);
+  --bg-selection: rgba(59, 158, 255, 0.22);
+
+  /* Crisp 1px hairline borders */
+  --border-subtle: #1f2530;
+  --border-default: #272e3b;
+  --border-strong: #353f52;
+  --border-focus: #3b9eff;
+
+  /* Typography */
+  --text-primary: #e6ebf2;
+  --text-secondary: #98a2b3;
+  --text-muted: #667085;
+  --text-inverse: #0d1015;
+
+  /* Single crisp IDE accent: Steel Cyan */
+  --accent: #3b9eff;
+  --accent-hover: #58adff;
+  --accent-muted: rgba(59, 158, 255, 0.14);
+  --accent-subtle: rgba(59, 158, 255, 0.07);
+
+  /* Muted GitHub/Zed semantic colors */
+  --success: #3fb97a;
+  --success-bg: rgba(63, 185, 122, 0.11);
+  --warning: #e0a546;
+  --warning-bg: rgba(224, 165, 70, 0.11);
+  --danger: #e5645e;
+  --danger-bg: rgba(229, 100, 94, 0.12);
+  --info: #4fb3d9;
+  --info-bg: rgba(79, 179, 217, 0.11);
+
+  /* Syntax / Code highlights */
+  --syn-key: #7cc4ff;
+  --syn-str: #7fd4a1;
+  --syn-num: #f0b86c;
+  --syn-bool: #e5837d;
+  --syn-comment: #5e6a7e;
+
+  /* Shadows */
+  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-strong);
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--border-default);
+
+  /* Shell Dimensions */
+  --titlebar-h: 38px;
+  --activitybar-w: 48px;
+  --statusbar-h: 26px;
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+}
+
+[data-theme="light"] {
+  --bg-chrome: #ebeff4;
+  --bg-sidebar: #f2f5f8;
+  --bg-canvas: #ffffff;
+  --bg-surface: #f7f9fb;
+  --bg-elevated: #eef2f6;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(17, 108, 214, 0.1);
+  --bg-selection: rgba(17, 108, 214, 0.18);
+
+  --border-subtle: #e4e9f0;
+  --border-default: #d4dbe5;
+  --border-strong: #bcc6d4;
+  --border-focus: #116cd6;
+
+  --text-primary: #141923;
+  --text-secondary: #4a5568;
+  --text-muted: #768396;
+  --text-inverse: #ffffff;
+
+  --accent: #116cd6;
+  --accent-hover: #0d5cb8;
+  --accent-muted: rgba(17, 108, 214, 0.12);
+  --accent-subtle: rgba(17, 108, 214, 0.06);
+
+  --success: #1b8a53;
+  --success-bg: rgba(27, 138, 83, 0.1);
+  --warning: #b07414;
+  --warning-bg: rgba(176, 116, 20, 0.1);
+  --danger: #c63d37;
+  --danger-bg: rgba(198, 61, 55, 0.09);
+  --info: #16769c;
+  --info-bg: rgba(22, 118, 156, 0.09);
+
+  --syn-key: #0b5bb5;
+  --syn-str: #167a48;
+  --syn-num: #a66208;
+  --syn-bool: #b5342e;
+  --syn-comment: #8592a6;
+
+  --shadow-modal: 0 22px 54px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--border-strong);
+  --shadow-pop: 0 10px 26px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--border-default);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Crisp IDE scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 140, 160, 0.24);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 140, 160, 0.42);
+}
+
+::selection {
+  background: var(--bg-selection);
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

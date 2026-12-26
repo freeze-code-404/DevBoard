@@ -1,0 +1,553 @@
+import { useCallback, useEffect, useState } from "react";
+import { Titlebar } from "./components/Titlebar";
+import { ActivityBar } from "./components/ActivityBar";
+import { StatusBar } from "./components/StatusBar";
+import { CommandPalette } from "./components/CommandPalette";
+import { ConsoleDrawer } from "./components/ConsoleDrawer";
+import { PathPickerModal } from "./components/PathPickerModal";
+import { ToastContainer } from "./components/ToastContainer";
+import { ProjectsView } from "./modules/ProjectsView";
+import { PortsView } from "./modules/PortsView";
+import { DeviceLabView } from "./modules/DeviceLabView";
+import { ToolboxView } from "./modules/ToolboxView";
+import { CommandBookView } from "./modules/CommandBookView";
+import { HttpInspectorView } from "./modules/HttpInspectorView";
+import { EnvInspectorView } from "./modules/EnvInspectorView";
+import { ScratchpadView } from "./modules/ScratchpadView";
+import { CleanerDockerView } from "./modules/CleanerDockerView";
+import { SettingsView } from "./modules/SettingsView";
+import { backend, isTauri } from "./lib/backend";
+import {
+  detectSmartClipboard,
+  type SmartClipboardSuggestion,
+  type ToolboxSubId,
+} from "./lib/toolbox";
+import type {
+  AdbStatus,
+  AppSettings,
+  ClipboardEntry,
+  ModuleId,
+  OsInfo,
+  PortEntry,
+  ProjectInfo,
+  ScratchpadTab,
+  Snippet,
+  TaskSummary,
+  TelemetrySnapshot,
+  ToastMessage,
+} from "./lib/types";
+
+const MODULE_ORDER: ModuleId[] = [
+  "projects",
+  "ports",
+  "devices",
+  "toolbox",
+  "commands",
+  "http",
+  "env",
+  "scratchpad",
+  "cleaner",
+];
+
+const DEFAULT_SETTINGS: AppSettings = {
+  scan_roots: [],
+  manual_projects: [],
+  preferred_ide: "auto",
+  preferred_terminal: "auto",
+  adb_path: "",
+  theme: "dark",
+  language: "it",
+  clipboard_watcher: true,
+  clipboard_paused: false,
+  mask_env_by_default: true,
+};
+
+export default function App() {
+  const [activeModule, setActiveModule] = useState<ModuleId>("projects");
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [osInfo, setOsInfo] = useState<OsInfo | null>(null);
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [selectedProjectPath, setSelectedProjectPath] = useState<string | null>(null);
+  const [ports, setPorts] = useState<PortEntry[]>([]);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [adbStatus, setAdbStatus] = useState<AdbStatus | null>(null);
+  const [snippets, setSnippets] = useState<Snippet[]>([]);
+  const [selectedSnippetId, setSelectedSnippetId] = useState<string | null>(null);
+  const [scratchpads, setScratchpads] = useState<ScratchpadTab[]>([]);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardEntry[]>([]);
+  const [smartClip, setSmartClip] = useState<SmartClipboardSuggestion | null>(null);
+  const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // Cross-module navigation handoffs
+  const [toolboxSubTool, setToolboxSubTool] = useState<ToolboxSubId>("format");
+  const [toolboxPayload, setToolboxPayload] = useState<string | null>(null);
+  const [httpIncomingUrl, setHttpIncomingUrl] = useState<string | null>(null);
+  const [httpIncomingCurl, setHttpIncomingCurl] = useState<string | null>(null);
+  const [envIncomingProject, setEnvIncomingProject] = useState<string | null>(null);
+  const [deviceIncomingPath, setDeviceIncomingPath] = useState<string | null>(null);
+
+  // Path picker modal state (for browser mode)
+  const [pathPicker, setPathPicker] = useState<{
+    open: boolean;
+    title: string;
+    dirsOnly?: boolean;
+    extensions?: string[];
+    onSelect: (path: string) => void;
+  }>({ open: false, title: "", onSelect: () => {} });
+
+  const toast = useCallback((kind: "success" | "error" | "info", text: string) => {
+    const id = crypto.randomUUID();
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3400);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", settings.theme === "light" ? "light" : "dark");
+    document.documentElement.lang = settings.language === "en" ? "en" : "it";
+  }, [settings.theme, settings.language]);
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      setProjects(await backend.listProjects());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshPorts = useCallback(async () => {
+    try {
+      const [p, t] = await Promise.all([backend.listPorts(), backend.getTelemetry()]);
+      setPorts(p);
+      setTelemetry(t);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      setAdbStatus(await backend.listDevices());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshTasks = useCallback(async () => {
+    try {
+      setTasks(await backend.listTasks());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshClipboard = useCallback(async () => {
+    try {
+      const res = await backend.getClipboardState();
+      setClipboardHistory(res.history);
+      if (res.current) {
+        setSmartClip(detectSmartClipboard(res.current));
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // Initial bootstrap
+  useEffect(() => {
+    (async () => {
+      try {
+        const [os, s, projs, snips, pads] = await Promise.all([
+          backend.getOsInfo(),
+          backend.getSettings(),
+          backend.listProjects(),
+          backend.getSnippets(),
+          backend.getScratchpads(),
+        ]);
+        setOsInfo(os);
+        setSettings(s);
+        setProjects(projs);
+        setSnippets(snips);
+        setScratchpads(pads);
+      } catch (e) {
+        toast("error", `Connessione backend non riuscita: ${String(e)}`);
+      }
+      refreshPorts();
+      refreshDevices();
+      refreshClipboard();
+      refreshTasks();
+    })();
+  }, []);
+
+  // Light background polling
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      refreshPorts();
+      refreshTasks();
+    }, 6000);
+    const devId = window.setInterval(() => {
+      refreshDevices();
+    }, 8000);
+    return () => {
+      window.clearInterval(id);
+      window.clearInterval(devId);
+    };
+  }, [refreshPorts, refreshTasks, refreshDevices]);
+
+  // Global IDE keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((p) => !p);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "`") {
+        e.preventDefault();
+        setConsoleOpen((o) => !o);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setActiveModule("settings");
+      } else if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        if (MODULE_ORDER[idx]) {
+          e.preventDefault();
+          setActiveModule(MODULE_ORDER[idx]);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const saveSettings = async (next: AppSettings) => {
+    try {
+      const saved = await backend.saveSettings(next);
+      setSettings(saved);
+      refreshProjects();
+    } catch (e) {
+      toast("error", String(e));
+    }
+  };
+
+  const handleToggleTheme = () => {
+    saveSettings({ ...settings, theme: settings.theme === "dark" ? "light" : "dark" });
+  };
+
+  const handleToggleLang = () => {
+    saveSettings({ ...settings, language: settings.language === "it" ? "en" : "it" });
+  };
+
+  const handleToggleClipboardPause = () => {
+    const nextPaused = !settings.clipboard_paused;
+    saveSettings({ ...settings, clipboard_paused: nextPaused });
+    toast("info", nextPaused ? "Clipboard history in pausa (Incognito)." : "Clipboard history riattivata.");
+  };
+
+  const addRootFolder = async () => {
+    const apply = async (dir: string) => {
+      if (!settings.scan_roots.includes(dir)) {
+        await saveSettings({ ...settings, scan_roots: [...settings.scan_roots, dir] });
+        toast("success", `Aggiunta root: ${dir}`);
+      }
+    };
+    if (isTauri()) {
+      const picked = await backend.pickNativePath({ directory: true, title: "Scegli cartella root progetti" });
+      if (picked) apply(picked);
+    } else {
+      setPathPicker({
+        open: true,
+        title: "Seleziona cartella root progetti",
+        dirsOnly: true,
+        onSelect: apply,
+      });
+    }
+  };
+
+  const addSingleProject = async () => {
+    const apply = async (dir: string) => {
+      if (!settings.manual_projects.includes(dir)) {
+        await saveSettings({ ...settings, manual_projects: [...settings.manual_projects, dir] });
+        setSelectedProjectPath(dir);
+        toast("success", `Aggiunto progetto: ${dir}`);
+      }
+    };
+    if (isTauri()) {
+      const picked = await backend.pickNativePath({ directory: true, title: "Scegli cartella progetto" });
+      if (picked) apply(picked);
+    } else {
+      setPathPicker({
+        open: true,
+        title: "Seleziona cartella progetto",
+        dirsOnly: true,
+        onSelect: apply,
+      });
+    }
+  };
+
+  const handleRunTask = async (label: string, command: string, cwd: string) => {
+    try {
+      const summary = await backend.startTask(label, command, cwd);
+      setActiveTaskId(summary.id);
+      setConsoleOpen(true);
+      refreshTasks();
+      toast("info", `Avviato: ${label}`);
+    } catch (e) {
+      toast("error", String(e));
+    }
+  };
+
+  const handleForwardUsb = async (port: number) => {
+    const dev = adbStatus?.devices.find((d) => d.state === "device");
+    if (!dev) {
+      toast("error", "Nessun dispositivo Android autorizzato collegato.");
+      return;
+    }
+    try {
+      const msg = await backend.addReversePort(dev.serial, port, port);
+      toast("success", msg);
+      setActiveModule("devices");
+    } catch (e) {
+      toast("error", String(e));
+    }
+  };
+
+  const handleApplySmartClip = (s: SmartClipboardSuggestion) => {
+    setActiveModule(s.targetModule);
+    if (s.subTool) {
+      setToolboxSubTool(s.subTool);
+      setToolboxPayload(s.content);
+    } else if (s.kind === "curl") {
+      setHttpIncomingCurl(s.content);
+    }
+  };
+
+  const authorizedDevices = adbStatus?.devices.filter((d) => d.state === "device") ?? [];
+  const runningTasksCount = tasks.filter((t) => t.status === "running").length;
+  const dirtyProjectsCount = projects.filter((p) => p.git.dirty_count + p.git.untracked_count > 0).length;
+
+  return (
+    <div className="ide-shell">
+      <Titlebar
+        activeModule={activeModule}
+        lang={settings.language}
+        theme={settings.theme}
+        smartClip={smartClip}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onToggleTheme={handleToggleTheme}
+        onApplySmartClip={handleApplySmartClip}
+      />
+
+      <div className="ide-body">
+        <ActivityBar
+          active={activeModule}
+          lang={settings.language}
+          deviceCount={authorizedDevices.length}
+          runningTaskCount={runningTasksCount}
+          onSelect={setActiveModule}
+        />
+
+        <div className="ide-main-column">
+          <div className="ide-workbench">
+            {activeModule === "projects" && (
+              <ProjectsView
+                projects={projects}
+                selectedPath={selectedProjectPath}
+                onSelectPath={setSelectedProjectPath}
+                onRefresh={refreshProjects}
+                onAddRoot={addRootFolder}
+                onAddProjectFolder={addSingleProject}
+                onRunTask={handleRunTask}
+                onOpenEnv={(p) => {
+                  setEnvIncomingProject(p);
+                  setActiveModule("env");
+                }}
+                onDeployFolder={(p) => {
+                  setDeviceIncomingPath(p);
+                  setActiveModule("devices");
+                }}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "ports" && (
+              <PortsView
+                ports={ports}
+                telemetry={telemetry}
+                deviceSerial={authorizedDevices[0]?.serial ?? null}
+                onRefresh={refreshPorts}
+                onTestHttp={(url) => {
+                  setHttpIncomingUrl(url);
+                  setActiveModule("http");
+                }}
+                onForwardUsb={handleForwardUsb}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "devices" && (
+              <DeviceLabView
+                adbStatus={adbStatus}
+                activePorts={ports}
+                initialDeployPath={deviceIncomingPath}
+                onConsumeInitialPath={() => setDeviceIncomingPath(null)}
+                onRefreshDevices={refreshDevices}
+                onOpenPathPicker={(opts) => setPathPicker({ ...opts, open: true })}
+                onTrackTask={(tid) => {
+                  setActiveTaskId(tid);
+                  setConsoleOpen(true);
+                  refreshTasks();
+                }}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "toolbox" && (
+              <ToolboxView
+                activeSubTool={toolboxSubTool}
+                onSelectSubTool={setToolboxSubTool}
+                incomingPayload={toolboxPayload}
+                onConsumePayload={() => setToolboxPayload(null)}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "commands" && (
+              <CommandBookView
+                snippets={snippets}
+                projects={projects}
+                selectedSnippetId={selectedSnippetId}
+                onSelectSnippetId={setSelectedSnippetId}
+                onSaveSnippets={async (next) => {
+                  const saved = await backend.saveSnippets(next);
+                  setSnippets(saved);
+                }}
+                onRunTask={handleRunTask}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "http" && (
+              <HttpInspectorView
+                incomingUrl={httpIncomingUrl}
+                incomingCurl={httpIncomingCurl}
+                onConsumeIncoming={() => {
+                  setHttpIncomingUrl(null);
+                  setHttpIncomingCurl(null);
+                }}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "env" && (
+              <EnvInspectorView
+                projects={projects}
+                initialProjectPath={envIncomingProject}
+                maskByDefault={settings.mask_env_by_default}
+                onConsumeInitialPath={() => setEnvIncomingProject(null)}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "scratchpad" && (
+              <ScratchpadView
+                tabs={scratchpads}
+                clipboardHistory={clipboardHistory}
+                clipboardPaused={settings.clipboard_paused}
+                onSaveTabs={async (next) => {
+                  setScratchpads(next);
+                  await backend.saveScratchpads(next);
+                }}
+                onRefreshClipboard={refreshClipboard}
+                onToggleClipboardPause={handleToggleClipboardPause}
+                onClipboardUpdate={setClipboardHistory}
+                onToast={toast}
+              />
+            )}
+
+            {activeModule === "cleaner" && (
+              <CleanerDockerView scanRoots={settings.scan_roots} onToast={toast} />
+            )}
+
+            {activeModule === "settings" && (
+              <SettingsView
+                settings={settings}
+                osInfo={osInfo}
+                adbStatus={adbStatus}
+                onSave={saveSettings}
+                onAddRoot={addRootFolder}
+                onRefreshDevices={refreshDevices}
+                onToast={toast}
+              />
+            )}
+          </div>
+
+          <ConsoleDrawer
+            open={consoleOpen}
+            tasks={tasks}
+            activeTaskId={activeTaskId}
+            onSelectTask={setActiveTaskId}
+            onClose={() => setConsoleOpen(false)}
+            onTasksChanged={refreshTasks}
+            onToast={toast}
+          />
+        </div>
+      </div>
+
+      <StatusBar
+        osInfo={osInfo}
+        telemetry={telemetry}
+        portCount={ports.length}
+        dirtyProjectsCount={dirtyProjectsCount}
+        deviceCount={authorizedDevices.length}
+        adbAvailable={adbStatus?.available ?? false}
+        runningTasksCount={runningTasksCount}
+        consoleOpen={consoleOpen}
+        clipboardPaused={settings.clipboard_paused}
+        lang={settings.language}
+        onNavigate={setActiveModule}
+        onToggleConsole={() => setConsoleOpen((o) => !o)}
+        onToggleClipboardPause={handleToggleClipboardPause}
+        onToggleLang={handleToggleLang}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        lang={settings.language}
+        theme={settings.theme}
+        projects={projects}
+        snippets={snippets}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={setActiveModule}
+        onOpenProject={(path) => {
+          setSelectedProjectPath(path);
+          setActiveModule("projects");
+        }}
+        onOpenToolboxTool={(tool) => {
+          setToolboxSubTool(tool);
+          setActiveModule("toolbox");
+        }}
+        onOpenSnippet={(id) => {
+          setSelectedSnippetId(id);
+          setActiveModule("commands");
+        }}
+        onToggleTheme={handleToggleTheme}
+        onToggleConsole={() => setConsoleOpen((o) => !o)}
+      />
+
+      <PathPickerModal
+        open={pathPicker.open}
+        title={pathPicker.title}
+        dirsOnly={pathPicker.dirsOnly}
+        extensions={pathPicker.extensions}
+        onSelect={pathPicker.onSelect}
+        onClose={() => setPathPicker((p) => ({ ...p, open: false }))}
+      />
+
+      <ToastContainer toasts={toasts} />
+    </div>
+  );
+}

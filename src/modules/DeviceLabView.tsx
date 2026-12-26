@@ -1,0 +1,1168 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  RefreshCw,
+  Upload,
+  FolderOpen,
+  FileArchive,
+  Package,
+  Usb,
+  Wifi,
+  Camera,
+  Terminal,
+  Play,
+  Square,
+  Trash2,
+  RotateCcw,
+  ExternalLink,
+  BatteryCharging,
+  Battery,
+  ScrollText,
+  Send,
+  Plus,
+  Copy,
+  CheckCircle2,
+  AlertTriangle,
+} from "lucide-react";
+import type {
+  AdbStatus,
+  DeployHistoryEntry,
+  DeployOptions,
+  DeployTargetInspection,
+  PortEntry,
+  ReversePortRule,
+  ScreenshotResult,
+} from "../lib/types";
+import { backend, copyText, formatBytes, formatRelativeTime, isTauri } from "../lib/backend";
+
+interface DeviceLabViewProps {
+  adbStatus: AdbStatus | null;
+  activePorts: PortEntry[];
+  initialDeployPath: string | null;
+  onConsumeInitialPath: () => void;
+  onRefreshDevices: () => void;
+  onOpenPathPicker: (opts: {
+    title: string;
+    dirsOnly?: boolean;
+    extensions?: string[];
+    onSelect: (path: string) => void;
+  }) => void;
+  onTrackTask: (taskId: string) => void;
+  onToast: (kind: "success" | "error" | "info", text: string) => void;
+}
+
+type LabTab = "deploy" | "reverse" | "logcat" | "packages" | "tools";
+
+export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
+  adbStatus,
+  activePorts,
+  initialDeployPath,
+  onConsumeInitialPath,
+  onRefreshDevices,
+  onOpenPathPicker,
+  onTrackTask,
+  onToast,
+}) => {
+  const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const [tab, setTab] = useState<LabTab>("deploy");
+
+  // Deploy state
+  const [targetPath, setTargetPath] = useState("");
+  const [inspection, setInspection] = useState<DeployTargetInspection | null>(null);
+  const [options, setOptions] = useState<DeployOptions>({
+    reinstall: true,
+    allow_downgrade: false,
+    grant_permissions: true,
+    selected_apk: null,
+    package_to_launch: null,
+    build_if_needed: true,
+  });
+  const [dragging, setDragging] = useState(false);
+  const [deployHistory, setDeployHistory] = useState<DeployHistoryEntry[]>([]);
+  const [deploying, setDeploying] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Reverse ports
+  const [rules, setRules] = useState<ReversePortRule[]>([]);
+  const [devPort, setDevPort] = useState("3000");
+  const [hostPort, setHostPort] = useState("3000");
+  const [phoneUrl, setPhoneUrl] = useState("http://localhost:3000");
+
+  // Logcat
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logLevel, setLogLevel] = useState("V");
+  const [logSearch, setLogSearch] = useState("");
+  const [logAuto, setLogAuto] = useState(false);
+
+  // Packages
+  const [packages, setPackages] = useState<string[]>([]);
+  const [pkgSearch, setPkgSearch] = useState("");
+  const [thirdPartyOnly, setThirdPartyOnly] = useState(true);
+
+  // Tools
+  const [screenshot, setScreenshot] = useState<ScreenshotResult | null>(null);
+  const [textToSend, setTextToSend] = useState("");
+  const [wifiAddr, setWifiAddr] = useState("");
+  const [shellCmd, setShellCmd] = useState("getprop ro.product.model");
+  const [shellOut, setShellOut] = useState("");
+
+  const devices = adbStatus?.devices ?? [];
+  const activeDevice =
+    devices.find((d) => d.serial === selectedSerial) ??
+    devices.find((d) => d.state === "device") ??
+    devices[0] ??
+    null;
+
+  useEffect(() => {
+    if (activeDevice && activeDevice.serial !== selectedSerial) {
+      setSelectedSerial(activeDevice.serial);
+    }
+  }, [activeDevice?.serial]);
+
+  const loadHistory = async () => {
+    try {
+      setDeployHistory(await backend.getDeployHistory());
+    } catch {
+      /* ignore */
+    }
+  };
+
+  useEffect(() => {
+    loadHistory();
+  }, []);
+
+  useEffect(() => {
+    if (initialDeployPath) {
+      inspectPath(initialDeployPath);
+      setTab("deploy");
+      onConsumeInitialPath();
+    }
+  }, [initialDeployPath]);
+
+  const inspectPath = async (p: string) => {
+    setTargetPath(p);
+    if (!p.trim()) {
+      setInspection(null);
+      return;
+    }
+    try {
+      const res = await backend.inspectDeployTarget(p);
+      setInspection(res);
+      setOptions((o) => ({
+        ...o,
+        selected_apk: res.apks_found[0] ?? null,
+      }));
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handleBrowseFile = async () => {
+    if (isTauri()) {
+      const picked = await backend.pickNativePath({
+        title: "Seleziona .apk o .zip",
+        extensions: ["apk", "zip"],
+      });
+      if (picked) inspectPath(picked);
+    } else {
+      onOpenPathPicker({
+        title: "Seleziona un file .apk o .zip",
+        dirsOnly: false,
+        extensions: ["apk", "zip"],
+        onSelect: (p) => inspectPath(p),
+      });
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    if (isTauri()) {
+      const picked = await backend.pickNativePath({
+        directory: true,
+        title: "Seleziona cartella progetto Android / Flutter / Web",
+      });
+      if (picked) inspectPath(picked);
+    } else {
+      onOpenPathPicker({
+        title: "Seleziona cartella progetto",
+        dirsOnly: true,
+        onSelect: (p) => inspectPath(p),
+      });
+    }
+  };
+
+  const handleDropFile = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    const tauriPath = (file as unknown as { path?: string }).path;
+    if (tauriPath) {
+      inspectPath(tauriPath);
+      return;
+    }
+    try {
+      onToast("info", `Caricamento e analisi di ${file.name}…`);
+      const res = await backend.uploadAndInspectFile(file);
+      setTargetPath(res.path);
+      setInspection(res);
+      setOptions((o) => ({ ...o, selected_apk: res.apks_found[0] ?? null }));
+      onToast("success", `Analizzato: ${res.name}`);
+    } catch (err) {
+      onToast("error", String(err));
+    }
+  };
+
+  const handleDeploy = async () => {
+    if (!activeDevice || activeDevice.state !== "device") {
+      onToast("error", "Collega e autorizza un dispositivo Android via USB prima del deploy.");
+      return;
+    }
+    if (!targetPath.trim()) {
+      onToast("error", "Seleziona un file .apk, un archivio .zip o una cartella progetto.");
+      return;
+    }
+    setDeploying(true);
+    try {
+      const taskId = await backend.deployTarget(activeDevice.serial, targetPath, options);
+      onTrackTask(taskId);
+      onToast("info", `Deploy avviato su ${activeDevice.model} (vedi Console Output).`);
+      setTimeout(loadHistory, 2500);
+    } catch (e) {
+      onToast("error", String(e));
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  // Reverse Ports
+  const loadReverse = async () => {
+    if (!activeDevice || activeDevice.state !== "device") return;
+    try {
+      setRules(await backend.listReversePorts(activeDevice.serial));
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  // Logcat
+  const loadLogcat = async () => {
+    if (!activeDevice || activeDevice.state !== "device") return;
+    try {
+      setLogLines(await backend.getLogcat(activeDevice.serial, logLevel, logSearch, 300));
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  // Packages
+  const loadPackages = async () => {
+    if (!activeDevice || activeDevice.state !== "device") return;
+    try {
+      setPackages(await backend.listPackages(activeDevice.serial, thirdPartyOnly));
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  useEffect(() => {
+    if (!activeDevice || activeDevice.state !== "device") return;
+    if (tab === "reverse") loadReverse();
+    if (tab === "logcat") loadLogcat();
+    if (tab === "packages") loadPackages();
+  }, [tab, activeDevice?.serial, activeDevice?.state, thirdPartyOnly]);
+
+  useEffect(() => {
+    if (!logAuto || tab !== "logcat" || !activeDevice || activeDevice.state !== "device") return;
+    const id = window.setInterval(loadLogcat, 2000);
+    return () => window.clearInterval(id);
+  }, [logAuto, tab, activeDevice?.serial, logLevel, logSearch]);
+
+  const handleRestartAdb = async () => {
+    try {
+      const msg = await backend.restartAdb();
+      onToast("success", msg);
+      onRefreshDevices();
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handleConnectWifi = async () => {
+    if (!wifiAddr.trim()) return;
+    try {
+      const msg = await backend.deviceAction("connect_wifi", { value: wifiAddr.trim() });
+      onToast("success", msg);
+      setWifiAddr("");
+      onRefreshDevices();
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handleScreenshot = async () => {
+    if (!activeDevice) return;
+    try {
+      const res = await backend.takeScreenshot(activeDevice.serial);
+      setScreenshot(res);
+      onToast("success", `Screenshot salvato (${formatBytes(res.size_bytes)}).`);
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handleRunShell = async () => {
+    if (!activeDevice || !shellCmd.trim()) return;
+    try {
+      const out = await backend.deviceAction("shell", {
+        serial: activeDevice.serial,
+        value: shellCmd.trim(),
+      });
+      setShellOut(out || "(nessun output)");
+    } catch (e) {
+      setShellOut(`ERROR: ${String(e)}`);
+    }
+  };
+
+  const filteredPkgs = packages.filter((p) =>
+    p.toLowerCase().includes(pkgSearch.trim().toLowerCase())
+  );
+
+  const classifyLogLine = (l: string) => {
+    const m = l.match(/\s([VDIWEF])\//);
+    return m ? m[1] : "D";
+  };
+
+  return (
+    <div className="split-view wide-left">
+      {/* Left Connected Devices Pane */}
+      <aside className="explorer-pane">
+        <div className="pane-header">
+          <span className="pane-title">Dispositivi ({devices.length})</span>
+          <div className="row" style={{ gap: 2 }}>
+            <button type="button" className="btn btn-ghost btn-icon sm" onClick={handleRestartAdb} title="Riavvia ADB server">
+              <RotateCcw size={12} />
+            </button>
+            <button type="button" className="btn btn-ghost btn-icon sm" onClick={onRefreshDevices} title="Aggiorna dispositivi">
+              <RefreshCw size={12} />
+            </button>
+          </div>
+        </div>
+
+        {/* ADB Status Banner */}
+        <div style={{ padding: "9px 12px", borderBottom: "1px solid var(--border-subtle)", fontSize: 11.5 }}>
+          <div className="row-between">
+            <span className="row" style={{ gap: 5, fontWeight: 600 }}>
+              <span
+                className={`status-dot ${adbStatus?.available ? "online" : "error"}`}
+              />
+              {adbStatus?.available ? "ADB Rilevato" : "ADB Assente"}
+            </span>
+            {adbStatus?.version && (
+              <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                {adbStatus.version.replace("Android Debug Bridge version ", "v")}
+              </span>
+            )}
+          </div>
+          {adbStatus?.path ? (
+            <div className="mono truncate" style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }} title={adbStatus.path}>
+              {adbStatus.path}
+            </div>
+          ) : (
+            <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 4 }}>
+              Installa Android Platform Tools (<code>winget install Google.PlatformTools</code> su Windows) o imposta il percorso in Impostazioni.
+            </div>
+          )}
+        </div>
+
+        {/* Device List */}
+        <div className="pane-scroll">
+          {devices.length === 0 ? (
+            <div style={{ padding: 14 }} className="col">
+              <div style={{ fontWeight: 600, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Nessun telefono collegato
+              </div>
+              <ol style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.65 }}>
+                <li>Attiva <strong>Opzioni sviluppatore</strong> su Android.</li>
+                <li>Abilita <strong>Debug USB</strong>.</li>
+                <li>Collega il telefono via cavo USB dati e accetta il prompt RSA sul display.</li>
+              </ol>
+            </div>
+          ) : (
+            devices.map((dev) => (
+              <button
+                key={dev.serial}
+                type="button"
+                className={`device-card ${activeDevice?.serial === dev.serial ? "active" : ""}`}
+                onClick={() => setSelectedSerial(dev.serial)}
+              >
+                <div className="row-between">
+                  <span className="row truncate" style={{ gap: 6, fontWeight: 600 }}>
+                    {dev.transport === "wifi" ? (
+                      <Wifi size={13} style={{ color: "var(--info)" }} />
+                    ) : (
+                      <Usb size={13} style={{ color: "var(--accent)" }} />
+                    )}
+                    <span className="truncate">{dev.model}</span>
+                  </span>
+                  <span
+                    className={`badge ${
+                      dev.state === "device"
+                        ? "badge-success"
+                        : dev.state === "unauthorized"
+                        ? "badge-warning"
+                        : "badge-danger"
+                    }`}
+                  >
+                    {dev.state}
+                  </span>
+                </div>
+
+                <div className="mono truncate" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                  {dev.serial}
+                </div>
+
+                {dev.state === "device" && (
+                  <div className="row-between" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                    <span>
+                      Android {dev.android_version || "?"} (API {dev.sdk_level || "?"})
+                    </span>
+                    {dev.battery_level !== null && (
+                      <span className="row tabular" style={{ gap: 3 }}>
+                        {dev.battery_charging ? (
+                          <BatteryCharging size={12} style={{ color: "var(--success)" }} />
+                        ) : (
+                          <Battery size={12} />
+                        )}
+                        {dev.battery_level}%
+                      </span>
+                    )}
+                  </div>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+
+        {/* Wireless ADB Connect */}
+        <div style={{ padding: 10, borderTop: "1px solid var(--border-subtle)" }} className="col">
+          <span className="pane-title">Connetti ADB Wi-Fi</span>
+          <div className="row">
+            <input
+              className="input input-sm mono"
+              style={{ flex: 1 }}
+              placeholder="192.168.1.50:5555"
+              value={wifiAddr}
+              onChange={(e) => setWifiAddr(e.target.value)}
+            />
+            <button type="button" className="btn btn-sm" onClick={handleConnectWifi}>
+              Connetti
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Right Device Workbench */}
+      <main className="detail-pane">
+        <div className="detail-header" style={{ flexWrap: "wrap" }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 17, fontWeight: 600, letterSpacing: "-0.02em" }}>
+              {activeDevice ? `${activeDevice.manufacturer} ${activeDevice.model}`.trim() : "Android Device Lab"}
+            </h1>
+            <div className="row-wrap" style={{ marginTop: 3, fontSize: 11.5, color: "var(--text-muted)" }}>
+              {activeDevice ? (
+                <>
+                  <span className="mono">{activeDevice.serial}</span>
+                  {activeDevice.abi && <span className="badge">{activeDevice.abi}</span>}
+                  {activeDevice.screen_resolution && <span className="badge mono">{activeDevice.screen_resolution}</span>}
+                  {activeDevice.ip_address && <span className="badge mono">{activeDevice.ip_address}</span>}
+                </>
+              ) : (
+                <span>Installa APK / ZIP / Progetti via USB, inoltra porte locali, leggi Logcat e controlla il telefono.</span>
+              )}
+            </div>
+          </div>
+          {activeDevice?.state === "unauthorized" && (
+            <span className="badge badge-warning">
+              <AlertTriangle size={11} /> Autorizza Debug USB sullo schermo del telefono
+            </span>
+          )}
+        </div>
+
+        <div className="tabs">
+          <button type="button" className={`tab-btn ${tab === "deploy" ? "active" : ""}`} onClick={() => setTab("deploy")}>
+            <Upload size={13} /> Deploy App (.apk / .zip / Folder)
+          </button>
+          <button type="button" className={`tab-btn ${tab === "reverse" ? "active" : ""}`} onClick={() => setTab("reverse")}>
+            <Usb size={13} /> USB Port Bridge
+          </button>
+          <button type="button" className={`tab-btn ${tab === "logcat" ? "active" : ""}`} onClick={() => setTab("logcat")}>
+            <ScrollText size={13} /> Logcat
+          </button>
+          <button type="button" className={`tab-btn ${tab === "packages" ? "active" : ""}`} onClick={() => setTab("packages")}>
+            <Package size={13} /> Pacchetti
+          </button>
+          <button type="button" className={`tab-btn ${tab === "tools" ? "active" : ""}`} onClick={() => setTab("tools")}>
+            <Camera size={13} /> Tools & Shell
+          </button>
+        </div>
+
+        <div className="detail-scroll col" style={{ gap: 14 }}>
+          {/* TAB 1: DEPLOY */}
+          {tab === "deploy" && (
+            <>
+              <div
+                className={`dropzone ${dragging ? "dragging" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={handleDropFile}
+              >
+                <Upload size={24} style={{ color: "var(--accent)" }} />
+                <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                  Trascina un file <code>.apk</code> o <code>.zip</code> oppure scegli dal disco
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-muted)", maxWidth: 480 }}>
+                  Supporta installazione diretta APK, estrazione sicura di archivi ZIP con APK, build automatica Gradle/Flutter da cartella progetto e rileva anche app web statiche.
+                </div>
+                <div className="row-wrap" style={{ justifyContent: "center", marginTop: 4 }}>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={handleBrowseFile}>
+                    <FileArchive size={13} /> Scegli .apk / .zip
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={handleBrowseFolder}>
+                    <FolderOpen size={13} /> Scegli Cartella Progetto
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload size={13} /> Upload dal browser
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".apk,.zip"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const res = await backend.uploadAndInspectFile(f);
+                        setTargetPath(res.path);
+                        setInspection(res);
+                        setOptions((o) => ({ ...o, selected_apk: res.apks_found[0] ?? null }));
+                        onToast("success", `Analizzato: ${res.name}`);
+                      } catch (err) {
+                        onToast("error", String(err));
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="row">
+                <input
+                  id="deploy-path-input"
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  placeholder="Percorso locale .apk, .zip o cartella progetto…"
+                  value={targetPath}
+                  onChange={(e) => setTargetPath(e.target.value)}
+                />
+                <button type="button" className="btn" onClick={() => inspectPath(targetPath)}>
+                  Analizza
+                </button>
+              </div>
+
+              {inspection && (
+                <div className="panel col">
+                  <div className="row-between">
+                    <div className="row" style={{ gap: 8 }}>
+                      <span className={`badge ${inspection.exists ? "badge-accent" : "badge-danger"}`}>
+                        {inspection.target_type}
+                      </span>
+                      <strong>{inspection.name}</strong>
+                      {inspection.size_bytes > 0 && (
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {formatBytes(inspection.size_bytes)}
+                        </span>
+                      )}
+                    </div>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      {inspection.recommended_action}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{inspection.summary}</div>
+
+                  {inspection.apks_found.length > 0 && (
+                    <div className="col" style={{ gap: 4 }}>
+                      <span className="pane-title">APK rilevati</span>
+                      <select
+                        className="select mono"
+                        value={options.selected_apk ?? inspection.apks_found[0]}
+                        onChange={(e) => setOptions((o) => ({ ...o, selected_apk: e.target.value }))}
+                      >
+                        {inspection.apks_found.map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="row-wrap" style={{ gap: 16, paddingTop: 4 }}>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={options.reinstall}
+                        onChange={(e) => setOptions((o) => ({ ...o, reinstall: e.target.checked }))}
+                      />
+                      <span>Reinstalla (<code>-r</code>)</span>
+                    </label>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={options.grant_permissions}
+                        onChange={(e) => setOptions((o) => ({ ...o, grant_permissions: e.target.checked }))}
+                      />
+                      <span>Auto-permessi (<code>-g</code>)</span>
+                    </label>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={options.allow_downgrade}
+                        onChange={(e) => setOptions((o) => ({ ...o, allow_downgrade: e.target.checked }))}
+                      />
+                      <span>Consenti downgrade (<code>-d</code>)</span>
+                    </label>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={options.build_if_needed}
+                        onChange={(e) => setOptions((o) => ({ ...o, build_if_needed: e.target.checked }))}
+                      />
+                      <span>Compila se Gradle/Flutter</span>
+                    </label>
+                  </div>
+
+                  <div className="row" style={{ gap: 8 }}>
+                    <input
+                      className="input input-sm mono"
+                      style={{ flex: 1 }}
+                      placeholder="Package da avviare automaticamente (opz. es. com.example.app)"
+                      value={options.package_to_launch ?? ""}
+                      onChange={(e) =>
+                        setOptions((o) => ({ ...o, package_to_launch: e.target.value || null }))
+                      }
+                    />
+                    <button
+                      id="deploy-install-btn"
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={deploying || !inspection.exists || activeDevice?.state !== "device"}
+                      onClick={handleDeploy}
+                    >
+                      <Play size={13} />
+                      {activeDevice?.state === "device"
+                        ? `Installa su ${activeDevice.model}`
+                        : "Nessun dispositivo pronto"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Recent Deploy History */}
+              <div className="panel-tight">
+                <div className="pane-header">
+                  <span className="pane-title">Cronologia Deploy Recenti</span>
+                </div>
+                {deployHistory.length === 0 ? (
+                  <div style={{ padding: 14, color: "var(--text-muted)", fontSize: 12 }}>
+                    I tuoi deploy USB appariranno qui per un redeploy in 1 click.
+                  </div>
+                ) : (
+                  deployHistory.slice(0, 8).map((h) => (
+                    <div key={h.id} className="script-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="row" style={{ gap: 6 }}>
+                          {h.status === "success" ? (
+                            <CheckCircle2 size={13} style={{ color: "var(--success)" }} />
+                          ) : (
+                            <AlertTriangle size={13} style={{ color: "var(--danger)" }} />
+                          )}
+                          <strong style={{ fontSize: 12 }}>{h.target_path.split(/[\\/]/).pop()}</strong>
+                          <span className="badge">{h.target_type}</span>
+                          <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            → {h.device_model} · {h.duration_ms}ms · {formatRelativeTime(h.timestamp)}
+                          </span>
+                        </div>
+                        <div className="truncate" style={{ fontSize: 11, color: "var(--text-muted)" }}>{h.message}</div>
+                      </div>
+                      <button type="button" className="btn btn-sm" onClick={() => inspectPath(h.target_path)}>
+                        Riusa
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {/* TAB 2: USB PORT BRIDGE (ADB REVERSE) */}
+          {tab === "reverse" && (
+            <div className="col" style={{ gap: 14 }}>
+              <div className="panel col">
+                <div className="section-label" style={{ marginBottom: 0 }}>
+                  <span>Espone server locali del PC al telefono (<code>adb reverse</code>)</span>
+                  <button type="button" className="btn btn-sm" onClick={loadReverse}>
+                    <RefreshCw size={12} /> Aggiorna
+                  </button>
+                </div>
+                <div className="row-wrap">
+                  <label className="row" style={{ fontSize: 12 }}>
+                    Porta telefono
+                    <input className="input input-sm mono" style={{ width: 82 }} value={devPort} onChange={(e) => setDevPort(e.target.value)} />
+                  </label>
+                  <span>→</span>
+                  <label className="row" style={{ fontSize: 12 }}>
+                    Porta PC
+                    <input className="input input-sm mono" style={{ width: 82 }} value={hostPort} onChange={(e) => setHostPort(e.target.value)} />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={activeDevice?.state !== "device"}
+                    onClick={async () => {
+                      if (!activeDevice) return;
+                      try {
+                        const msg = await backend.addReversePort(activeDevice.serial, Number(devPort), Number(hostPort));
+                        onToast("success", msg);
+                        loadReverse();
+                      } catch (e) {
+                        onToast("error", String(e));
+                      }
+                    }}
+                  >
+                    <Plus size={12} /> Aggiungi Bridge
+                  </button>
+                  {rules.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={async () => {
+                        if (!activeDevice) return;
+                        try {
+                          await backend.removeReversePort(activeDevice.serial, undefined, true);
+                          loadReverse();
+                        } catch (e) {
+                          onToast("error", String(e));
+                        }
+                      }}
+                    >
+                      Rimuovi tutte
+                    </button>
+                  )}
+                </div>
+
+                {activePorts.filter((p) => p.category === "dev").length > 0 && (
+                  <div className="chip-row">
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Porte dev attive sul PC:</span>
+                    {activePorts
+                      .filter((p) => p.category === "dev")
+                      .slice(0, 6)
+                      .map((p) => (
+                        <button
+                          key={`${p.port}-${p.pid}`}
+                          type="button"
+                          className="chip mono"
+                          onClick={() => {
+                            setDevPort(String(p.port));
+                            setHostPort(String(p.port));
+                            setPhoneUrl(`http://localhost:${p.port}`);
+                          }}
+                        >
+                          :{p.port} ({p.process_name})
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="panel-tight">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Protocollo</th>
+                      <th>Porta Telefono</th>
+                      <th>Porta PC</th>
+                      <th style={{ textAlign: "right" }}>Azioni</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rules.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
+                          Nessun bridge USB attivo.
+                        </td>
+                      </tr>
+                    ) : (
+                      rules.map((r) => (
+                        <tr key={r.raw}>
+                          <td className="mono">{r.protocol}</td>
+                          <td className="mono">localhost:{r.device_port}</td>
+                          <td className="mono">127.0.0.1:{r.host_port}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() =>
+                                activeDevice &&
+                                backend
+                                  .deviceAction("open_url", {
+                                    serial: activeDevice.serial,
+                                    value: `http://localhost:${r.device_port}`,
+                                  })
+                                  .then((m) => onToast("success", m))
+                                  .catch((e) => onToast("error", String(e)))
+                              }
+                            >
+                              <ExternalLink size={12} /> Apri sul telefono
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon sm"
+                              onClick={() =>
+                                activeDevice &&
+                                backend
+                                  .removeReversePort(activeDevice.serial, r.device_port)
+                                  .then(() => loadReverse())
+                              }
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="panel row">
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  value={phoneUrl}
+                  onChange={(e) => setPhoneUrl(e.target.value)}
+                  placeholder="http://localhost:3000"
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={activeDevice?.state !== "device"}
+                  onClick={() =>
+                    activeDevice &&
+                    backend
+                      .deviceAction("open_url", { serial: activeDevice.serial, value: phoneUrl })
+                      .then((m) => onToast("success", m))
+                      .catch((e) => onToast("error", String(e)))
+                  }
+                >
+                  <ExternalLink size={13} /> Apri URL sul dispositivo
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: LOGCAT */}
+          {tab === "logcat" && (
+            <div className="col" style={{ flex: 1, minHeight: 360 }}>
+              <div className="row-wrap" style={{ justifyContent: "space-between" }}>
+                <div className="row-wrap">
+                  {(["V", "D", "I", "W", "E"] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      className={`chip mono ${logLevel === lvl ? "active" : ""}`}
+                      onClick={() => setLogLevel(lvl)}
+                    >
+                      *:{lvl}
+                    </button>
+                  ))}
+                  <input
+                    className="input input-sm"
+                    style={{ width: 220 }}
+                    placeholder="Filtra testo o tag…"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                  />
+                </div>
+                <div className="row">
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${logAuto ? "btn-primary" : ""}`}
+                    onClick={() => setLogAuto((a) => !a)}
+                  >
+                    {logAuto ? <Square size={11} /> : <Play size={11} />}
+                    {logAuto ? "Live ON" : "Auto-refresh"}
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={loadLogcat}>
+                    <RefreshCw size={12} /> Leggi
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      copyText(logLines.join("\n"));
+                      onToast("success", "Logcat copiato.");
+                    }}
+                  >
+                    <Copy size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={activeDevice?.state !== "device"}
+                    onClick={() =>
+                      activeDevice &&
+                      backend.clearLogcat(activeDevice.serial).then(() => {
+                        setLogLines([]);
+                        onToast("info", "Logcat pulito.");
+                      })
+                    }
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="logcat-view">
+                {logLines.length === 0 ? (
+                  <div style={{ color: "var(--text-muted)" }}>
+                    {activeDevice?.state === "device"
+                      ? "Premi Leggi o attiva Live per leggere i log del dispositivo."
+                      : "Collega un dispositivo Android autorizzato per leggere il logcat."}
+                  </div>
+                ) : (
+                  logLines.map((l, i) => (
+                    <div key={i} className={`logcat-line ${classifyLogLine(l)}`}>
+                      {l}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: PACKAGES */}
+          {tab === "packages" && (
+            <div className="col">
+              <div className="row-wrap" style={{ justifyContent: "space-between" }}>
+                <div className="row">
+                  <input
+                    className="input input-sm mono"
+                    style={{ width: 260 }}
+                    placeholder="Cerca com.example…"
+                    value={pkgSearch}
+                    onChange={(e) => setPkgSearch(e.target.value)}
+                  />
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={thirdPartyOnly}
+                      onChange={(e) => setThirdPartyOnly(e.target.checked)}
+                    />
+                    Solo app terze parti
+                  </label>
+                </div>
+                <button type="button" className="btn btn-sm" onClick={loadPackages}>
+                  <RefreshCw size={12} /> Aggiorna ({filteredPkgs.length})
+                </button>
+              </div>
+
+              <div className="panel-tight">
+                {filteredPkgs.length === 0 ? (
+                  <div style={{ padding: 20, color: "var(--text-muted)", fontSize: 12 }}>
+                    Nessun pacchetto caricato.
+                  </div>
+                ) : (
+                  filteredPkgs.map((pkg) => (
+                    <div key={pkg} className="script-row">
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {pkg}
+                      </span>
+                      <div className="row" style={{ gap: 4 }}>
+                        {(["launch", "stop", "clear", "uninstall"] as const).map((act) => (
+                          <button
+                            key={act}
+                            type="button"
+                            className={`btn btn-sm ${act === "uninstall" ? "btn-danger" : ""}`}
+                            onClick={() =>
+                              activeDevice &&
+                              backend
+                                .packageAction(activeDevice.serial, pkg, act)
+                                .then((m) => {
+                                  onToast("success", m);
+                                  if (act === "uninstall") loadPackages();
+                                })
+                                .catch((e) => onToast("error", String(e)))
+                            }
+                          >
+                            {act === "launch" ? "Avvia" : act === "stop" ? "Stop" : act === "clear" ? "Pulisci dati" : "Disinstalla"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 5: TOOLS & SHELL */}
+          {tab === "tools" && (
+            <div className="col" style={{ gap: 14 }}>
+              <div className="grid-2" style={{ alignItems: "start" }}>
+                <div className="panel col">
+                  <div className="section-label" style={{ marginBottom: 0 }}>
+                    <span>Screenshot Dispositivo</span>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={activeDevice?.state !== "device"}
+                      onClick={handleScreenshot}
+                    >
+                      <Camera size={12} /> Cattura
+                    </button>
+                  </div>
+                  {screenshot ? (
+                    <div className="col">
+                      <img src={screenshot.data_url} alt="Android screenshot" className="screenshot-preview" />
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        {screenshot.saved_path}
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      Cattura istantaneamente lo schermo del telefono collegato via USB in PNG.
+                    </div>
+                  )}
+                </div>
+
+                <div className="col">
+                  <div className="panel col">
+                    <span className="section-label" style={{ marginBottom: 0 }}>
+                      Invia Testo al Campo Attivo
+                    </span>
+                    <div className="row">
+                      <input
+                        className="input"
+                        style={{ flex: 1 }}
+                        placeholder="Digita credenziali o URL test sul PC…"
+                        value={textToSend}
+                        onChange={(e) => setTextToSend(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={activeDevice?.state !== "device"}
+                        onClick={() =>
+                          activeDevice &&
+                          backend
+                            .deviceAction("input_text", { serial: activeDevice.serial, value: textToSend })
+                            .then((m) => onToast("success", m))
+                            .catch((e) => onToast("error", String(e)))
+                        }
+                      >
+                        <Send size={12} /> Invia
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="panel col">
+                    <span className="section-label" style={{ marginBottom: 0 }}>
+                      Wi-Fi Debugging & Riavvio
+                    </span>
+                    <div className="row-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={activeDevice?.state !== "device"}
+                        onClick={() =>
+                          activeDevice &&
+                          backend
+                            .deviceAction("enable_wifi", { serial: activeDevice.serial, port: 5555 })
+                            .then((m) => onToast("success", m))
+                            .catch((e) => onToast("error", String(e)))
+                        }
+                      >
+                        <Wifi size={12} /> Abilita tcpip:5555
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={activeDevice?.state !== "device"}
+                        onClick={() =>
+                          activeDevice &&
+                          backend
+                            .deviceAction("reboot", { serial: activeDevice.serial, value: "" })
+                            .then((m) => onToast("info", m))
+                        }
+                      >
+                        Reboot
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={activeDevice?.state !== "device"}
+                        onClick={() =>
+                          activeDevice &&
+                          backend
+                            .deviceAction("reboot", { serial: activeDevice.serial, value: "bootloader" })
+                            .then((m) => onToast("info", m))
+                        }
+                      >
+                        Bootloader
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="panel col">
+                <span className="section-label" style={{ marginBottom: 0 }}>
+                  <span>ADB Shell Console</span>
+                </span>
+                <div className="row">
+                  <span className="mono" style={{ color: "var(--accent)", fontSize: 12 }}>
+                    adb shell
+                  </span>
+                  <input
+                    className="input mono"
+                    style={{ flex: 1 }}
+                    value={shellCmd}
+                    onChange={(e) => setShellCmd(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && handleRunShell()}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={activeDevice?.state !== "device"}
+                    onClick={handleRunShell}
+                  >
+                    <Terminal size={12} /> Esegui
+                  </button>
+                </div>
+                <div className="code-output" style={{ minHeight: 120, maxHeight: 260 }}>
+                  {shellOut || "Output shell…"}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+};

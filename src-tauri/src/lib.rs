@@ -1,0 +1,538 @@
+use devboard_core::{
+    cleaner::{self, ArtifactEntry, TrashResult},
+    clipboard,
+    devices::{self, AdbStatus, DeployOptions, DeployTargetInspection, ReversePortRule, ScreenshotResult},
+    docker::{self, DockerStatus},
+    env_inspector::{self, EnvDiffResult, EnvEntry, EnvFileInfo},
+    network::{self, DnsLookupResult, HttpResponseResult, TcpCheckResult, TlsCertResult},
+    os::{self, BrowseResult, OsInfo},
+    ports::{self, PortEntry},
+    projects::{self, ProjectInfo},
+    runner::{TaskLogsResponse, TaskSummary},
+    storage::{
+        AppSettings, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore, ProjectMeta,
+        SavedHttpRequest, ScratchpadTab, Snippet,
+    },
+    telemetry::{self, TelemetrySnapshot},
+    AppState,
+};
+use tauri::State;
+
+#[tauri::command]
+fn get_os_info() -> OsInfo {
+    os::get_os_info()
+}
+
+#[tauri::command]
+fn open_in_ide(state: State<'_, AppState>, path: String, cmd: Option<String>) -> Result<(), String> {
+    let ide = cmd.unwrap_or_else(|| state.storage.load_settings().preferred_ide);
+    os::open_in_ide(&path, &ide)
+}
+
+#[tauri::command]
+fn open_in_terminal(state: State<'_, AppState>, path: String, cmd: Option<String>) -> Result<(), String> {
+    let term = cmd.unwrap_or_else(|| state.storage.load_settings().preferred_terminal);
+    os::open_in_terminal(&path, &term)
+}
+
+#[tauri::command]
+fn open_in_explorer(path: String) -> Result<(), String> {
+    os::open_in_file_manager(&path)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    os::open_external_url(&url)
+}
+
+#[tauri::command]
+fn browse_directory(
+    path: Option<String>,
+    dirs_only: bool,
+    extensions: Vec<String>,
+) -> Result<BrowseResult, String> {
+    os::browse_directory(path.as_deref(), dirs_only, &extensions)
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.storage.load_settings()
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    state.storage.save_settings(&settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+fn export_backup(state: State<'_, AppState>) -> DevBoardBackup {
+    state.storage.export_backup()
+}
+
+#[tauri::command]
+fn import_backup(state: State<'_, AppState>, backup: DevBoardBackup) -> Result<(), String> {
+    state.storage.import_backup(&backup)
+}
+
+#[tauri::command]
+async fn get_telemetry() -> Result<TelemetrySnapshot, String> {
+    tokio::task::spawn_blocking(telemetry::get_telemetry)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_ports() -> Result<Vec<PortEntry>, String> {
+    tokio::task::spawn_blocking(ports::list_listening_ports)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn kill_process(pid: u32, force: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || ports::kill_process_safe(pid, force))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo>, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || projects::scan_projects(&storage))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_project_meta(
+    state: State<'_, AppState>,
+    path: String,
+    meta: ProjectMeta,
+) -> Result<ProjectMeta, String> {
+    projects::update_project_meta(&state.storage, &path, meta)
+}
+
+#[tauri::command]
+fn start_task(
+    state: State<'_, AppState>,
+    label: String,
+    command: String,
+    cwd: String,
+) -> Result<TaskSummary, String> {
+    state.runner.start_command(label, command, cwd)
+}
+
+#[tauri::command]
+fn list_tasks(state: State<'_, AppState>) -> Vec<TaskSummary> {
+    state.runner.list_tasks()
+}
+
+#[tauri::command]
+fn get_task_logs(
+    state: State<'_, AppState>,
+    id: String,
+    since_seq: usize,
+) -> Result<TaskLogsResponse, String> {
+    state.runner.get_task_logs(&id, since_seq)
+}
+
+#[tauri::command]
+fn stop_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.runner.stop_task(&id)
+}
+
+#[tauri::command]
+fn clear_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.runner.clear_task(&id)
+}
+
+#[tauri::command]
+async fn list_devices(state: State<'_, AppState>) -> Result<AdbStatus, String> {
+    let adb = state.storage.load_settings().adb_path;
+    tokio::task::spawn_blocking(move || devices::list_devices(&adb))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restart_adb(state: State<'_, AppState>) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    tokio::task::spawn_blocking(move || devices::restart_adb_server(&adb))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_deploy_target(path: String) -> Result<DeployTargetInspection, String> {
+    tokio::task::spawn_blocking(move || devices::inspect_deploy_target(&path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn deploy_target(
+    state: State<'_, AppState>,
+    serial: String,
+    target_path: String,
+    options: DeployOptions,
+) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    devices::deploy_target(&state.storage, &state.runner, &adb, serial, target_path, options)
+}
+
+#[tauri::command]
+fn get_deploy_history(state: State<'_, AppState>) -> Vec<DeployHistoryEntry> {
+    state.storage.load_deploy_history()
+}
+
+#[tauri::command]
+fn list_reverse_ports(
+    state: State<'_, AppState>,
+    serial: String,
+) -> Result<Vec<ReversePortRule>, String> {
+    let adb = state.storage.load_settings().adb_path;
+    devices::list_reverse_ports(&adb, &serial)
+}
+
+#[tauri::command]
+fn add_reverse_port(
+    state: State<'_, AppState>,
+    serial: String,
+    device_port: u16,
+    host_port: u16,
+) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    devices::add_reverse_port(&adb, &serial, device_port, host_port)
+}
+
+#[tauri::command]
+fn remove_reverse_port(
+    state: State<'_, AppState>,
+    serial: String,
+    device_port: Option<u16>,
+    all: bool,
+) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    if all {
+        devices::remove_all_reverse_ports(&adb, &serial)
+    } else if let Some(dp) = device_port {
+        devices::remove_reverse_port(&adb, &serial, dp)
+    } else {
+        Err("Specify device_port or all=true".into())
+    }
+}
+
+#[tauri::command]
+async fn get_logcat(
+    state: State<'_, AppState>,
+    serial: String,
+    level: String,
+    search: String,
+    lines: usize,
+) -> Result<Vec<String>, String> {
+    let adb = state.storage.load_settings().adb_path;
+    tokio::task::spawn_blocking(move || devices::get_logcat(&adb, &serial, &level, &search, lines))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn clear_logcat(state: State<'_, AppState>, serial: String) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    devices::clear_logcat(&adb, &serial)
+}
+
+#[tauri::command]
+async fn list_packages(
+    state: State<'_, AppState>,
+    serial: String,
+    third_party_only: bool,
+) -> Result<Vec<String>, String> {
+    let adb = state.storage.load_settings().adb_path;
+    tokio::task::spawn_blocking(move || devices::list_packages(&adb, &serial, third_party_only))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn package_action(
+    state: State<'_, AppState>,
+    serial: String,
+    package: String,
+    action: String,
+) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    devices::package_action(&adb, &serial, &package, &action)
+}
+
+#[tauri::command]
+async fn take_screenshot(
+    state: State<'_, AppState>,
+    serial: String,
+) -> Result<ScreenshotResult, String> {
+    let adb = state.storage.load_settings().adb_path;
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || devices::take_screenshot(&storage, &adb, &serial))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn device_action(
+    state: State<'_, AppState>,
+    serial: Option<String>,
+    action: String,
+    value: Option<String>,
+    port: Option<u16>,
+) -> Result<String, String> {
+    let adb = state.storage.load_settings().adb_path;
+    let s = serial.unwrap_or_default();
+    let v = value.unwrap_or_default();
+    match action.as_str() {
+        "open_url" => devices::open_url_on_device(&adb, &s, &v),
+        "input_text" => devices::input_text_on_device(&adb, &s, &v),
+        "enable_wifi" => devices::enable_wifi_adb(&adb, &s, port.unwrap_or(5555)),
+        "connect_wifi" => devices::connect_wifi_adb(&adb, &v),
+        "shell" => devices::run_adb_shell(&adb, &s, &v),
+        "reboot" => devices::reboot_device(&adb, &s, &v),
+        _ => Err(format!("Unsupported device action: {action}")),
+    }
+}
+
+#[tauri::command]
+fn get_snippets(state: State<'_, AppState>) -> Vec<Snippet> {
+    state.storage.load_snippets()
+}
+
+#[tauri::command]
+fn save_snippets(state: State<'_, AppState>, items: Vec<Snippet>) -> Result<Vec<Snippet>, String> {
+    state.storage.save_snippets(&items)?;
+    Ok(items)
+}
+
+#[tauri::command]
+fn get_scratchpads(state: State<'_, AppState>) -> Vec<ScratchpadTab> {
+    state.storage.load_scratchpads()
+}
+
+#[tauri::command]
+fn save_scratchpads(
+    state: State<'_, AppState>,
+    tabs: Vec<ScratchpadTab>,
+) -> Result<Vec<ScratchpadTab>, String> {
+    state.storage.save_scratchpads(&tabs)?;
+    Ok(tabs)
+}
+
+#[tauri::command]
+fn get_clipboard_state(state: State<'_, AppState>) -> serde_json::Value {
+    let cur = clipboard::read_system_clipboard();
+    if let Some(txt) = &cur {
+        let _ = clipboard::record_clipboard_item(&state.storage, txt);
+    }
+    serde_json::json!({
+        "current": cur.unwrap_or_default(),
+        "history": state.storage.load_clipboard()
+    })
+}
+
+#[tauri::command]
+fn clipboard_action(
+    state: State<'_, AppState>,
+    action: String,
+    id: Option<String>,
+    text: Option<String>,
+) -> Result<Vec<ClipboardEntry>, String> {
+    match action.as_str() {
+        "copy" => {
+            let t = text.unwrap_or_default();
+            let _ = clipboard::write_system_clipboard(&t);
+            Ok(clipboard::record_clipboard_item(&state.storage, &t))
+        }
+        "record" => Ok(clipboard::record_clipboard_item(
+            &state.storage,
+            text.as_deref().unwrap_or(""),
+        )),
+        "pin" => Ok(clipboard::toggle_pin(&state.storage, id.as_deref().unwrap_or(""))),
+        "delete" => Ok(clipboard::delete_entry(&state.storage, id.as_deref().unwrap_or(""))),
+        "clear" => Ok(clipboard::clear_unpinned(&state.storage)),
+        _ => Err("Unknown clipboard action".into()),
+    }
+}
+
+#[tauri::command]
+fn get_http_store(state: State<'_, AppState>) -> HttpStore {
+    state.storage.load_http_store()
+}
+
+#[tauri::command]
+fn save_http_saved(
+    state: State<'_, AppState>,
+    saved: Vec<SavedHttpRequest>,
+) -> Result<HttpStore, String> {
+    let mut store = state.storage.load_http_store();
+    store.saved = saved;
+    state.storage.save_http_store(&store)?;
+    Ok(store)
+}
+
+#[tauri::command]
+async fn send_http_request(
+    state: State<'_, AppState>,
+    req: SavedHttpRequest,
+) -> Result<HttpResponseResult, String> {
+    Ok(network::send_http_request(&state.storage, req).await)
+}
+
+#[tauri::command]
+async fn tcp_port_check(host: String, port: u16, timeout_ms: u64) -> Result<TcpCheckResult, String> {
+    Ok(network::tcp_port_check(&host, port, timeout_ms).await)
+}
+
+#[tauri::command]
+async fn dns_lookup(host: String) -> Result<DnsLookupResult, String> {
+    Ok(network::dns_lookup(&host).await)
+}
+
+#[tauri::command]
+async fn inspect_tls_cert(host: String, port: u16) -> Result<TlsCertResult, String> {
+    Ok(network::inspect_tls_cert(&host, port).await)
+}
+
+#[tauri::command]
+fn list_env_files(project_path: String) -> Vec<EnvFileInfo> {
+    env_inspector::list_env_files(&project_path)
+}
+
+#[tauri::command]
+fn read_env_file(path: String) -> Result<Vec<EnvEntry>, String> {
+    env_inspector::read_env_file(&path)
+}
+
+#[tauri::command]
+fn write_env_file(path: String, entries: Vec<EnvEntry>) -> Result<(), String> {
+    env_inspector::write_env_file(&path, &entries)
+}
+
+#[tauri::command]
+fn diff_env_files(env_path: String, example_path: String) -> Result<EnvDiffResult, String> {
+    env_inspector::diff_env_files(&env_path, &example_path)
+}
+
+#[tauri::command]
+async fn scan_artifacts(
+    state: State<'_, AppState>,
+    roots: Option<Vec<String>>,
+) -> Result<Vec<ArtifactEntry>, String> {
+    let settings = state.storage.load_settings();
+    let targets = roots.filter(|r| !r.is_empty()).unwrap_or(settings.scan_roots);
+    tokio::task::spawn_blocking(move || cleaner::scan_artifacts(&targets))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trash_artifacts(paths: Vec<String>) -> Result<TrashResult, String> {
+    tokio::task::spawn_blocking(move || cleaner::trash_artifacts(&paths))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_docker_containers() -> Result<DockerStatus, String> {
+    tokio::task::spawn_blocking(docker::list_containers)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn docker_action(id: String, action: String, tail: Option<usize>) -> Result<String, String> {
+    if action == "logs" {
+        docker::container_logs(&id, tail.unwrap_or(150))
+    } else {
+        docker::container_action(&id, &action)
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = AppState::new();
+    let cb_storage = app_state.storage.clone();
+
+    std::thread::spawn(move || {
+        let mut last_text = String::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            if let Some(txt) = clipboard::read_system_clipboard() {
+                if !txt.trim().is_empty() && txt != last_text {
+                    last_text = txt.clone();
+                    let _ = clipboard::record_clipboard_item(&cb_storage, &txt);
+                }
+            }
+        }
+    });
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            get_os_info,
+            open_in_ide,
+            open_in_terminal,
+            open_in_explorer,
+            open_external_url,
+            browse_directory,
+            get_settings,
+            save_settings,
+            export_backup,
+            import_backup,
+            get_telemetry,
+            list_ports,
+            kill_process,
+            list_projects,
+            save_project_meta,
+            start_task,
+            list_tasks,
+            get_task_logs,
+            stop_task,
+            clear_task,
+            list_devices,
+            restart_adb,
+            inspect_deploy_target,
+            deploy_target,
+            get_deploy_history,
+            list_reverse_ports,
+            add_reverse_port,
+            remove_reverse_port,
+            get_logcat,
+            clear_logcat,
+            list_packages,
+            package_action,
+            take_screenshot,
+            device_action,
+            get_snippets,
+            save_snippets,
+            get_scratchpads,
+            save_scratchpads,
+            get_clipboard_state,
+            clipboard_action,
+            get_http_store,
+            save_http_saved,
+            send_http_request,
+            tcp_port_check,
+            dns_lookup,
+            inspect_tls_cert,
+            list_env_files,
+            read_env_file,
+            write_env_file,
+            diff_env_files,
+            scan_artifacts,
+            trash_artifacts,
+            list_docker_containers,
+            docker_action
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DevBoard");
+}

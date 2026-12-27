@@ -1,13 +1,17 @@
 use devboard_core::{
     cleaner::{self, ArtifactEntry, TrashResult},
     clipboard,
-    devices::{self, AdbStatus, DeployOptions, DeployTargetInspection, ReversePortRule, ScreenshotResult},
+    devices::{
+        self, AdbStatus, DeployCompatibilityCheck, DeployOptions, DeployTargetInspection,
+        ReversePortRule, ScreenshotResult,
+    },
     docker::{self, DockerStatus},
     env_inspector::{self, EnvDiffResult, EnvEntry, EnvFileInfo},
     network::{self, DnsLookupResult, HttpResponseResult, TcpCheckResult, TlsCertResult},
     os::{self, BrowseResult, OsInfo},
     ports::{self, PortEntry},
-    projects::{self, GitDetails, ProjectInfo},
+    projects::{self, GitCommitDetail, GitDetails, GitGraphResponse, ProjectAnalytics, ProjectInfo},
+    pull_requests::{self, CreatePrRequest, PrCenterStatus, PullRequestDetail, PullRequestSummary},
     runner::{TaskLogsResponse, TaskSummary},
     storage::{
         AppSettings, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore, KeyValuePair,
@@ -134,6 +138,120 @@ async fn git_quick_action(
 }
 
 #[tauri::command]
+async fn get_project_analytics(path: String) -> Result<ProjectAnalytics, String> {
+    tokio::task::spawn_blocking(move || projects::get_project_analytics(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_git_graph(path: String, limit: usize) -> Result<GitGraphResponse, String> {
+    tokio::task::spawn_blocking(move || projects::get_git_graph(&path, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_commit_detail(path: String, hash: String) -> Result<GitCommitDetail, String> {
+    tokio::task::spawn_blocking(move || projects::get_commit_detail(&path, &hash))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_working_diff(
+    path: String,
+    file_path: Option<String>,
+    staged: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        projects::get_working_diff(&path, file_path.as_deref(), staged)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_stage_action(
+    path: String,
+    action: String,
+    file_path: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        projects::git_stage_action(&path, &action, file_path.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_commit(path: String, message: String, stage_all: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || projects::git_commit(&path, &message, stage_all))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_push(
+    path: String,
+    set_upstream: bool,
+    force_with_lease: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || projects::git_push(&path, set_upstream, force_with_lease))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_create_branch(
+    path: String,
+    branch_name: String,
+    checkout: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || projects::git_create_branch(&path, &branch_name, checkout))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_pull_requests(
+    app_state: State<'_, AppState>,
+    path: String,
+    state: String,
+) -> Result<PrCenterStatus, String> {
+    Ok(pull_requests::list_pull_requests(&app_state.storage, &path, &state).await)
+}
+
+#[tauri::command]
+async fn get_pull_request_detail(
+    state: State<'_, AppState>,
+    path: String,
+    number: u64,
+) -> Result<PullRequestDetail, String> {
+    pull_requests::get_pull_request_detail(&state.storage, &path, number).await
+}
+
+#[tauri::command]
+async fn create_pull_request(
+    state: State<'_, AppState>,
+    path: String,
+    req: CreatePrRequest,
+) -> Result<PullRequestSummary, String> {
+    pull_requests::create_pull_request(&state.storage, &path, req).await
+}
+
+#[tauri::command]
+async fn pr_action(
+    state: State<'_, AppState>,
+    path: String,
+    number: u64,
+    action: String,
+    body: Option<String>,
+) -> Result<String, String> {
+    pull_requests::pr_action(&state.storage, &path, number, &action, body.as_deref()).await
+}
+
+#[tauri::command]
 fn start_task(
     state: State<'_, AppState>,
     label: String,
@@ -188,6 +306,20 @@ async fn inspect_deploy_target(path: String) -> Result<DeployTargetInspection, S
     tokio::task::spawn_blocking(move || devices::inspect_deploy_target(&path))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_deploy_compatibility(
+    state: State<'_, AppState>,
+    serial: String,
+    target_path: String,
+) -> Result<DeployCompatibilityCheck, String> {
+    let adb = state.storage.load_settings().adb_path;
+    tokio::task::spawn_blocking(move || {
+        devices::check_deploy_compatibility(&adb, &serial, &target_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -551,6 +683,18 @@ pub fn run() {
             save_project_meta,
             get_git_details,
             git_quick_action,
+            get_project_analytics,
+            get_git_graph,
+            get_commit_detail,
+            get_working_diff,
+            git_stage_action,
+            git_commit,
+            git_push,
+            git_create_branch,
+            list_pull_requests,
+            get_pull_request_detail,
+            create_pull_request,
+            pr_action,
             start_task,
             list_tasks,
             get_task_logs,
@@ -559,6 +703,7 @@ pub fn run() {
             list_devices,
             restart_adb,
             inspect_deploy_target,
+            check_deploy_compatibility,
             deploy_target,
             get_deploy_history,
             list_reverse_ports,

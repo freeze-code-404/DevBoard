@@ -15,9 +15,13 @@ import {
   Moon,
   ArrowRight,
   Keyboard,
+  Layers,
+  GitBranch,
+  GitPullRequest,
 } from "lucide-react";
 import type { ModuleId, ProjectInfo, Snippet } from "../lib/types";
 import type { ToolboxSubId } from "../lib/toolbox";
+import type { ProjectSubTab } from "../modules/ProjectsView";
 import { MODULE_LABELS } from "../lib/i18n";
 
 interface PaletteItem {
@@ -38,6 +42,7 @@ interface CommandPaletteProps {
   onClose: () => void;
   onNavigate: (m: ModuleId) => void;
   onOpenProject: (path: string) => void;
+  onOpenProjectSubTab?: (tab: ProjectSubTab) => void;
   onOpenToolboxTool: (tool: ToolboxSubId) => void;
   onOpenSnippet: (id: string) => void;
   onToggleTheme: () => void;
@@ -54,6 +59,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onClose,
   onNavigate,
   onOpenProject,
+  onOpenProjectSubTab,
   onOpenToolboxTool,
   onOpenSnippet,
   onToggleTheme,
@@ -86,6 +92,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: "m-cleaner", label: labels.cleaner, group: "Modulo", hint: "Ctrl+9", icon: <HardDrive size={14} />, run: () => onNavigate("cleaner") },
       { id: "m-settings", label: labels.settings, group: "Modulo", hint: "Ctrl+,", icon: <Settings size={14} />, run: () => onNavigate("settings") },
     ];
+
+    const subTabActions: PaletteItem[] = onOpenProjectSubTab
+      ? [
+          {
+            id: "ps-schematic",
+            label: "Progetto: Schemi Architettura & Metriche",
+            group: "Vista",
+            icon: <Layers size={14} />,
+            run: () => onOpenProjectSubTab("schematic"),
+          },
+          {
+            id: "ps-git",
+            label: "Progetto: Git Graph, Commit & Push",
+            group: "Vista",
+            icon: <GitBranch size={14} />,
+            run: () => onOpenProjectSubTab("git"),
+          },
+          {
+            id: "ps-prs",
+            label: "Progetto: Centro Pull Requests",
+            group: "Vista",
+            icon: <GitPullRequest size={14} />,
+            run: () => onOpenProjectSubTab("prs"),
+          },
+        ]
+      : [];
 
     const toolList: [ToolboxSubId, string][] = [
       ["format", "JSON / YAML / TOML / XML Formatter & Tree"],
@@ -152,8 +184,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     ];
 
-    return [...modItems, ...actions, ...projItems, ...tools, ...snipItems];
-  }, [lang, theme, projects, snippets, onNavigate, onOpenProject, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole, onOpenShortcuts]);
+    return [...modItems, ...subTabActions, ...actions, ...projItems, ...tools, ...snipItems];
+  }, [lang, theme, projects, snippets, onNavigate, onOpenProject, onOpenProjectSubTab, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole, onOpenShortcuts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

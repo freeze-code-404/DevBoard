@@ -5,6 +5,8 @@ import type {
   ArtifactEntry,
   BrowseResult,
   ClipboardEntry,
+  CreatePrRequest,
+  DeployCompatibilityCheck,
   DeployHistoryEntry,
   DeployOptions,
   DeployTargetInspection,
@@ -13,14 +15,20 @@ import type {
   EnvDiffResult,
   EnvEntry,
   EnvFileInfo,
+  GitCommitDetail,
   GitDetails,
+  GitGraphResponse,
   HttpResponseResult,
   HttpStore,
   KeyValuePair,
   OsInfo,
   PortEntry,
+  PrCenterStatus,
+  ProjectAnalytics,
   ProjectInfo,
   ProjectMeta,
+  PullRequestDetail,
+  PullRequestSummary,
   ReversePortRule,
   SavedHttpRequest,
   ScratchpadTab,
@@ -193,6 +201,115 @@ export const backend = {
     return r.message;
   },
 
+  async getProjectAnalytics(path: string): Promise<ProjectAnalytics> {
+    if (isTauri()) return invoke("get_project_analytics", { path });
+    return httpJson(`/projects/analytics?path=${encodeURIComponent(path)}`);
+  },
+
+  async getGitGraph(path: string, limit = 60): Promise<GitGraphResponse> {
+    if (isTauri()) return invoke("get_git_graph", { path, limit });
+    return httpJson(`/projects/git/graph?path=${encodeURIComponent(path)}&limit=${limit}`);
+  },
+
+  async getCommitDetail(path: string, hash: string): Promise<GitCommitDetail> {
+    if (isTauri()) return invoke("get_commit_detail", { path, hash });
+    return httpJson(
+      `/projects/git/commit?path=${encodeURIComponent(path)}&hash=${encodeURIComponent(hash)}`
+    );
+  },
+
+  async getWorkingDiff(path: string, filePath?: string, staged = false): Promise<string> {
+    if (isTauri()) return invoke("get_working_diff", { path, filePath, staged });
+    const q = new URLSearchParams({ path, staged: String(staged) });
+    if (filePath) q.set("file_path", filePath);
+    const r = await httpJson<{ diff: string }>(`/projects/git/diff?${q.toString()}`);
+    return r.diff;
+  },
+
+  async gitStageAction(
+    path: string,
+    action: "stage_all" | "unstage_all" | "stage_file" | "unstage_file" | "discard_file",
+    filePath?: string
+  ): Promise<string> {
+    if (isTauri()) return invoke("git_stage_action", { path, action, filePath });
+    const r = await httpJson<{ message: string }>("/projects/git/stage", {
+      method: "POST",
+      body: JSON.stringify({ path, action, file_path: filePath }),
+    });
+    return r.message;
+  },
+
+  async gitCommit(path: string, message: string, stageAll = false): Promise<string> {
+    if (isTauri()) return invoke("git_commit", { path, message, stageAll });
+    const r = await httpJson<{ message: string }>("/projects/git/commit", {
+      method: "POST",
+      body: JSON.stringify({ path, message, stage_all: stageAll }),
+    });
+    return r.message;
+  },
+
+  async gitPush(path: string, setUpstream = false, forceWithLease = false): Promise<string> {
+    if (isTauri()) return invoke("git_push", { path, setUpstream, forceWithLease });
+    const r = await httpJson<{ message: string }>("/projects/git/push", {
+      method: "POST",
+      body: JSON.stringify({ path, set_upstream: setUpstream, force_with_lease: forceWithLease }),
+    });
+    return r.message;
+  },
+
+  async gitCreateBranch(path: string, branchName: string, checkout = true): Promise<string> {
+    if (isTauri()) return invoke("git_create_branch", { path, branchName, checkout });
+    const r = await httpJson<{ message: string }>("/projects/git/branch", {
+      method: "POST",
+      body: JSON.stringify({ path, branch_name: branchName, checkout }),
+    });
+    return r.message;
+  },
+
+  async listPullRequests(
+    path: string,
+    state: "open" | "closed" | "all" = "open"
+  ): Promise<PrCenterStatus> {
+    if (isTauri()) return invoke("list_pull_requests", { path, state });
+    return httpJson(`/projects/prs?path=${encodeURIComponent(path)}&state=${encodeURIComponent(state)}`);
+  },
+
+  async getPullRequestDetail(path: string, number: number): Promise<PullRequestDetail> {
+    if (isTauri()) return invoke("get_pull_request_detail", { path, number });
+    return httpJson(`/projects/prs/detail?path=${encodeURIComponent(path)}&number=${number}`);
+  },
+
+  async createPullRequest(path: string, req: CreatePrRequest): Promise<PullRequestSummary> {
+    if (isTauri()) return invoke("create_pull_request", { path, req });
+    return httpJson("/projects/prs/create", {
+      method: "POST",
+      body: JSON.stringify({ path, req }),
+    });
+  },
+
+  async prAction(
+    path: string,
+    number: number,
+    action:
+      | "checkout"
+      | "merge_squash"
+      | "merge_commit"
+      | "merge_rebase"
+      | "close"
+      | "reopen"
+      | "ready"
+      | "comment"
+      | "approve",
+    body?: string
+  ): Promise<string> {
+    if (isTauri()) return invoke("pr_action", { path, number, action, body });
+    const r = await httpJson<{ message: string }>("/projects/prs/action", {
+      method: "POST",
+      body: JSON.stringify({ path, number, action, body }),
+    });
+    return r.message;
+  },
+
   async startTask(label: string, command: string, cwd: string): Promise<TaskSummary> {
     if (isTauri()) return invoke("start_task", { label, command, cwd });
     return httpJson("/tasks/start", {
@@ -235,6 +352,17 @@ export const backend = {
   async inspectDeployTarget(path: string): Promise<DeployTargetInspection> {
     if (isTauri()) return invoke("inspect_deploy_target", { path });
     return httpJson("/devices/inspect", { method: "POST", body: JSON.stringify({ path }) });
+  },
+
+  async checkDeployCompatibility(
+    serial: string,
+    targetPath: string
+  ): Promise<DeployCompatibilityCheck> {
+    if (isTauri()) return invoke("check_deploy_compatibility", { serial, targetPath });
+    return httpJson("/devices/compatibility", {
+      method: "POST",
+      body: JSON.stringify({ serial, target_path: targetPath }),
+    });
   },
 
   async uploadAndInspectFile(file: File): Promise<DeployTargetInspection> {

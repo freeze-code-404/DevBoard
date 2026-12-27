@@ -7,6 +7,7 @@ pub mod network;
 pub mod os;
 pub mod ports;
 pub mod projects;
+pub mod pull_requests;
 pub mod runner;
 pub mod storage;
 pub mod telemetry;

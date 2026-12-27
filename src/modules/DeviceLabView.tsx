@@ -30,9 +30,15 @@ import {
   Volume2,
   Volume1,
   FileUp,
+  ShieldCheck,
+  ShieldAlert,
+  ChevronDown,
+  ChevronRight,
+  Wrench,
 } from "lucide-react";
 import type {
   AdbStatus,
+  DeployCompatibilityCheck,
   DeployHistoryEntry,
   DeployOptions,
   DeployTargetInspection,
@@ -41,6 +47,7 @@ import type {
   ScreenshotResult,
 } from "../lib/types";
 import { backend, copyText, formatBytes, formatRelativeTime, isTauri } from "../lib/backend";
+import { DeployPipelineCard } from "../components/DeployPipelineCard";
 
 interface DeviceLabViewProps {
   adbStatus: AdbStatus | null;
@@ -83,7 +90,21 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     selected_apk: null,
     package_to_launch: null,
     build_if_needed: true,
+    allow_test_only: true,
+    clear_data_before: false,
+    uninstall_first: false,
+    build_mode: "debug",
+    custom_build_command: "",
+    auto_launch: true,
+    launch_activity: "",
+    selected_apks: [],
   });
+  const [compat, setCompat] = useState<DeployCompatibilityCheck | null>(null);
+  const [compatLoading, setCompatLoading] = useState(false);
+  const [permsOpen, setPermsOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [openLogcatAfter, setOpenLogcatAfter] = useState(false);
+  const [activeDeployTaskId, setActiveDeployTaskId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [deployHistory, setDeployHistory] = useState<DeployHistoryEntry[]>([]);
   const [deploying, setDeploying] = useState(false);
@@ -140,24 +161,69 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     loadHistory();
   }, []);
 
+  const applyInspection = (res: DeployTargetInspection) => {
+    setInspection(res);
+    setCompat(null);
+    setPermsOpen(false);
+    setArchiveOpen(false);
+    const defaultSelected =
+      res.target_type === "split_apks"
+        ? res.apk_items?.map((a) => a.path) ?? res.apks_found
+        : res.apks_found.length > 0
+        ? [res.apks_found[0]]
+        : [];
+    setOptions((o) => ({
+      ...o,
+      selected_apk: res.apks_found[0] ?? null,
+      selected_apks: defaultSelected,
+      package_to_launch: res.detected_package ?? res.apk_meta?.package_name ?? o.package_to_launch,
+      launch_activity: res.apk_meta?.launchable_activity ?? "",
+      custom_build_command: "",
+      build_mode: "debug",
+    }));
+  };
+
   const inspectPath = async (p: string) => {
     setTargetPath(p);
     if (!p.trim()) {
       setInspection(null);
+      setCompat(null);
       return;
     }
     try {
       const res = await backend.inspectDeployTarget(p);
-      setInspection(res);
-      setOptions((o) => ({
-        ...o,
-        selected_apk: res.apks_found[0] ?? null,
-        package_to_launch: res.detected_package ?? o.package_to_launch,
-      }));
+      applyInspection(res);
     } catch (e) {
       onToast("error", String(e));
     }
   };
+
+  useEffect(() => {
+    if (!inspection?.exists || !activeDevice || activeDevice.state !== "device") {
+      setCompat(null);
+      return;
+    }
+    if (inspection.target_type === "web_static" || inspection.target_type === "web_project") {
+      setCompat(null);
+      return;
+    }
+    let cancelled = false;
+    setCompatLoading(true);
+    backend
+      .checkDeployCompatibility(activeDevice.serial, inspection.path)
+      .then((res) => {
+        if (!cancelled) setCompat(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCompat(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCompatLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspection?.path, inspection?.exists, activeDevice?.serial, activeDevice?.state]);
 
   // Native Tauri v2 Drag & Drop support (Windows WebView2 / macOS / Linux)
   useEffect(() => {
@@ -242,19 +308,14 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
       onToast("info", `Caricamento e analisi di ${file.name}…`);
       const res = await backend.uploadAndInspectFile(file);
       setTargetPath(res.path);
-      setInspection(res);
-      setOptions((o) => ({
-        ...o,
-        selected_apk: res.apks_found[0] ?? null,
-        package_to_launch: res.detected_package ?? o.package_to_launch,
-      }));
+      applyInspection(res);
       onToast("success", `Analizzato: ${res.name}`);
     } catch (err) {
       onToast("error", String(err));
     }
   };
 
-  const handleDeploy = async () => {
+  const handleDeploy = async (patch?: Partial<DeployOptions>) => {
     if (!activeDevice || activeDevice.state !== "device") {
       onToast("error", "Collega e autorizza un dispositivo Android via USB prima del deploy.");
       return;
@@ -263,13 +324,18 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
       onToast("error", "Seleziona un file .apk, un archivio .zip o una cartella progetto.");
       return;
     }
+    const mergedOpts: DeployOptions = patch ? { ...options, ...patch } : options;
+    if (patch) setOptions(mergedOpts);
     setDeploying(true);
     try {
-      const taskId = await backend.deployTarget(activeDevice.serial, targetPath, options);
+      const taskId = await backend.deployTarget(activeDevice.serial, targetPath, mergedOpts);
+      setActiveDeployTaskId(taskId);
       onTrackTask(taskId);
       const actionVerb =
-        inspection?.target_type === "web_static" ? "Preview Web USB avviata" : "Deploy avviato";
-      onToast("info", `${actionVerb} su ${activeDevice.model} (vedi Console Output).`);
+        inspection?.target_type === "web_static" || inspection?.target_type === "web_project"
+          ? "Preview Web USB avviata"
+          : "Deploy avviato";
+      onToast("info", `${actionVerb} su ${activeDevice.model}.`);
       setTimeout(loadHistory, 2500);
     } catch (e) {
       onToast("error", String(e));
@@ -421,6 +487,10 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
       ? "Nessun dispositivo pronto"
       : inspection?.target_type === "web_static"
       ? `Avvia Preview Web USB su ${activeDevice.model}`
+      : inspection?.target_type === "web_project"
+      ? `Compila & Preview Web USB su ${activeDevice.model}`
+      : (options.selected_apks?.length ?? 0) >= 2
+      ? `Installa ${options.selected_apks!.length} APK su ${activeDevice.model}`
       : inspection?.target_type === "split_apks"
       ? `Installa Split APKs su ${activeDevice.model}`
       : `Installa su ${activeDevice.model}`;
@@ -645,12 +715,7 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                           try {
                             const res = await backend.uploadAndInspectFile(f);
                             setTargetPath(res.path);
-                            setInspection(res);
-                            setOptions((o) => ({
-                              ...o,
-                              selected_apk: res.apks_found[0] ?? null,
-                              package_to_launch: res.detected_package ?? o.package_to_launch,
-                            }));
+                            applyInspection(res);
                             onToast("success", `Analizzato: ${res.name}`);
                           } catch (err) {
                             onToast("error", String(err));
@@ -678,22 +743,31 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
               </div>
 
               {inspection && (
-                <div className="panel col">
-                  <div className="row-between" style={{ flexWrap: "wrap" }}>
-                    <div className="row-wrap" style={{ gap: 8 }}>
+                <div className="panel col" style={{ gap: 12 }}>
+                  {/* Header summary */}
+                  <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="row-wrap" style={{ gap: 7 }}>
                       <span className={`badge ${inspection.exists ? "badge-accent" : "badge-danger"}`}>
                         {inspection.target_type}
                       </span>
-                      <strong>{inspection.name}</strong>
-                      {inspection.size_bytes > 0 && (
+                      <strong style={{ fontSize: 14 }}>
+                        {inspection.apk_meta?.app_label || inspection.name}
+                      </strong>
+                      {inspection.apk_meta?.app_label && (
                         <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {formatBytes(inspection.size_bytes)}
+                          ({inspection.name})
                         </span>
                       )}
-                      {inspection.detected_package && (
-                        <span className="badge badge-success mono" title="Package ID rilevato automaticamente">
-                          {inspection.detected_package}
+                      {inspection.size_bytes > 0 && (
+                        <span className="badge mono">{formatBytes(inspection.size_bytes)}</span>
+                      )}
+                      {(inspection.detected_package || inspection.apk_meta?.package_name) && (
+                        <span className="badge badge-success mono" title="Package ID rilevato">
+                          {inspection.detected_package || inspection.apk_meta?.package_name}
                         </span>
+                      )}
+                      {inspection.apk_meta?.is_debuggable && (
+                        <span className="badge badge-warning">debuggable</span>
                       )}
                     </div>
                     <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -702,83 +776,505 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{inspection.summary}</div>
 
-                  {inspection.apks_found.length > 0 && inspection.target_type !== "split_apks" && (
-                    <div className="col" style={{ gap: 4 }}>
-                      <span className="pane-title">APK rilevati ({inspection.apks_found.length})</span>
-                      <select
-                        className="select mono"
-                        value={options.selected_apk ?? inspection.apks_found[0]}
-                        onChange={(e) => setOptions((o) => ({ ...o, selected_apk: e.target.value }))}
-                      >
-                        {inspection.apks_found.map((a) => (
-                          <option key={a} value={a}>
-                            {a}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  {inspection.target_type === "split_apks" && (
-                    <div className="chip-row">
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Split bundle ({inspection.apks_found.length} APK):</span>
-                      {inspection.apks_found.slice(0, 6).map((a) => (
-                        <span key={a} className="badge mono">{a.split(/[\\/]/).pop()}</span>
+                  {/* Warnings from deep inspection */}
+                  {inspection.warnings && inspection.warnings.length > 0 && (
+                    <div className="deploy-preflight warn">
+                      {inspection.warnings.map((w, idx) => (
+                        <div key={idx} className="row" style={{ gap: 6 }}>
+                          <AlertTriangle size={13} style={{ color: "var(--warning)", flexShrink: 0 }} />
+                          <span>{w}</span>
+                        </div>
                       ))}
                     </div>
                   )}
 
-                  {inspection.target_type !== "web_static" && (
-                    <div className="row-wrap" style={{ gap: 16, paddingTop: 4 }}>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={options.reinstall}
-                          onChange={(e) => setOptions((o) => ({ ...o, reinstall: e.target.checked }))}
-                        />
-                        <span>Reinstalla (<code>-r</code>)</span>
-                      </label>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={options.grant_permissions}
-                          onChange={(e) => setOptions((o) => ({ ...o, grant_permissions: e.target.checked }))}
-                        />
-                        <span>Auto-permessi (<code>-g</code>)</span>
-                      </label>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={options.allow_downgrade}
-                          onChange={(e) => setOptions((o) => ({ ...o, allow_downgrade: e.target.checked }))}
-                        />
-                        <span>Consenti downgrade (<code>-d</code>)</span>
-                      </label>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={options.build_if_needed}
-                          onChange={(e) => setOptions((o) => ({ ...o, build_if_needed: e.target.checked }))}
-                        />
-                        <span>Compila se Gradle/Flutter</span>
-                      </label>
+                  {/* Rich APK Metadata Grid */}
+                  {inspection.apk_meta && (
+                    <div className="deploy-meta-grid">
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Versione</span>
+                        <span className="deploy-meta-v mono truncate">
+                          {inspection.apk_meta.version_name ?? "n/d"}
+                          {inspection.apk_meta.version_code ? ` (${inspection.apk_meta.version_code})` : ""}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">SDK Range</span>
+                        <span className="deploy-meta-v mono">
+                          {inspection.apk_meta.min_sdk ? `API ${inspection.apk_meta.min_sdk}` : "?"}
+                          {" → "}
+                          {inspection.apk_meta.target_sdk ? `API ${inspection.apk_meta.target_sdk}` : "?"}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Struttura / DEX</span>
+                        <span className="deploy-meta-v mono">
+                          {inspection.apk_meta.dex_count} DEX · {inspection.apk_meta.entry_count} file
+                          {inspection.apk_meta.has_resources ? " · res" : ""}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Firma APK</span>
+                        <span className="deploy-meta-v mono truncate" title={inspection.apk_meta.signing_schemes.join(", ")}>
+                          {inspection.apk_meta.signing_schemes.length > 0
+                            ? inspection.apk_meta.signing_schemes.join(" + ")
+                            : "Non rilevata"}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell" style={{ gridColumn: "span 2" }}>
+                        <span className="deploy-meta-k">ABI Native</span>
+                        <span className="deploy-meta-v row-wrap" style={{ gap: 4 }}>
+                          {inspection.apk_meta.native_abis.length > 0 ? (
+                            inspection.apk_meta.native_abis.map((abi) => (
+                              <span key={abi} className="badge mono">{abi}</span>
+                            ))
+                          ) : (
+                            <span style={{ color: "var(--text-muted)" }}>Architettura neutra / solo DEX</span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell" style={{ gridColumn: "span 2" }}>
+                        <span className="deploy-meta-k">Launchable Activity</span>
+                        <span className="deploy-meta-v mono truncate" title={inspection.apk_meta.launchable_activity ?? ""}>
+                          {inspection.apk_meta.launchable_activity ?? "Auto (CATEGORY_LAUNCHER)"}
+                        </span>
+                      </div>
                     </div>
                   )}
 
-                  <div className="row" style={{ gap: 8 }}>
-                    {inspection.target_type !== "web_static" ? (
-                      <input
-                        className="input input-sm mono"
-                        style={{ flex: 1 }}
-                        placeholder="Package da avviare automaticamente (opz. es. com.example.app)"
-                        value={options.package_to_launch ?? ""}
-                        onChange={(e) =>
-                          setOptions((o) => ({ ...o, package_to_launch: e.target.value || null }))
-                        }
-                      />
+                  {/* Project Build Metadata Grid */}
+                  {inspection.project_meta && (
+                    <div className="deploy-meta-grid">
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Build System</span>
+                        <span className="deploy-meta-v mono">{inspection.project_meta.build_system}</span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Framework</span>
+                        <span className="deploy-meta-v">{inspection.project_meta.framework}</span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">SDK / Versione</span>
+                        <span className="deploy-meta-v mono">
+                          {inspection.project_meta.min_sdk ? `min ${inspection.project_meta.min_sdk}` : "—"}
+                          {inspection.project_meta.target_sdk ? ` / tgt ${inspection.project_meta.target_sdk}` : ""}
+                          {inspection.project_meta.version_name ? ` · v${inspection.project_meta.version_name}` : ""}
+                        </span>
+                      </div>
+                      <div className="deploy-meta-cell">
+                        <span className="deploy-meta-k">Toolchain</span>
+                        <span className="deploy-meta-v">
+                          <span className={`badge ${inspection.project_meta.tool_available ? "badge-success" : "badge-warning"}`}>
+                            {inspection.project_meta.tool_available ? "Pronto" : "Non rilevato"}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Device Compatibility Pre-Flight Check */}
+                  {activeDevice?.state === "device" &&
+                    inspection.target_type !== "web_static" &&
+                    inspection.target_type !== "web_project" && (
+                      <div
+                        className={`deploy-preflight ${
+                          compatLoading
+                            ? ""
+                            : compat && !compat.compatible
+                            ? "error"
+                            : compat?.warnings.length
+                            ? "warn"
+                            : compat
+                            ? "ok"
+                            : ""
+                        }`}
+                      >
+                        {compatLoading ? (
+                          <span style={{ color: "var(--text-muted)" }}>
+                            Verifica compatibilità con {activeDevice.model}…
+                          </span>
+                        ) : compat ? (
+                          <>
+                            <div className="row-between" style={{ flexWrap: "wrap", gap: 6 }}>
+                              <span className="row" style={{ gap: 6, fontWeight: 600 }}>
+                                {compat.compatible ? (
+                                  <ShieldCheck size={14} style={{ color: "var(--success)" }} />
+                                ) : (
+                                  <ShieldAlert size={14} style={{ color: "var(--danger)" }} />
+                                )}
+                                {compat.compatible
+                                  ? `Compatibile con ${activeDevice.model}`
+                                  : `Incompatibilità rilevata con ${activeDevice.model}`}
+                              </span>
+                              <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                API {compat.device_sdk ?? "?"} · {compat.device_abi || "abi?"}
+                                {compat.is_already_installed &&
+                                  ` · installata v${compat.installed_version_name ?? "?"} (${compat.installed_version_code ?? "?"})`}
+                              </span>
+                            </div>
+                            {compat.issues.map((m, i) => (
+                              <div key={`i-${i}`} style={{ color: "var(--danger)", fontSize: 11.5 }}>• {m}</div>
+                            ))}
+                            {compat.warnings.map((m, i) => (
+                              <div key={`w-${i}`} style={{ color: "var(--warning)", fontSize: 11.5 }}>• {m}</div>
+                            ))}
+                            {compat.notes.map((m, i) => (
+                              <div key={`n-${i}`} style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>• {m}</div>
+                            ))}
+                          </>
+                        ) : null}
+                      </div>
+                    )}
+
+                  {/* Collapsible Permissions */}
+                  {((inspection.apk_meta?.permissions.length ?? 0) > 0 ||
+                    (inspection.project_meta?.permissions.length ?? 0) > 0) && (
+                    <div>
+                      <button
+                        type="button"
+                        className="deploy-collapsible-btn"
+                        onClick={() => setPermsOpen((o) => !o)}
+                      >
+                        {permsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <span>
+                          Permessi richiesti (
+                          {inspection.apk_meta?.permissions.length ??
+                            inspection.project_meta?.permissions.length ??
+                            0}
+                          )
+                        </span>
+                        {(inspection.apk_meta?.dangerous_permissions.length ?? 0) > 0 && (
+                          <span className="badge badge-warning">
+                            {inspection.apk_meta!.dangerous_permissions.length} sensibili
+                          </span>
+                        )}
+                      </button>
+                      {permsOpen && (
+                        <div className="chip-row" style={{ marginTop: 6 }}>
+                          {(
+                            inspection.apk_meta?.permissions ??
+                            inspection.project_meta?.permissions ??
+                            []
+                          ).map((perm) => {
+                            const isDang =
+                              inspection.apk_meta?.dangerous_permissions.includes(perm) ??
+                              /CAMERA|RECORD_AUDIO|LOCATION|CONTACTS|STORAGE|MEDIA|SMS|CALL_PHONE|BLUETOOTH_CONNECT|BLUETOOTH_SCAN|POST_NOTIFICATIONS/.test(
+                                perm
+                              );
+                            const short = perm.replace("android.permission.", "");
+                            return (
+                              <span
+                                key={perm}
+                                className={`badge mono ${isDang ? "badge-warning" : ""}`}
+                                title={perm}
+                              >
+                                {short}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Multi-APK Selectable Table */}
+                  {inspection.apk_items && inspection.apk_items.length > 0 && inspection.target_type !== "apk" && (
+                    <div className="col" style={{ gap: 5 }}>
+                      <div className="row-between">
+                        <span className="pane-title">
+                          Pacchetti APK nell'archivio ({inspection.apk_items.length})
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                          {(options.selected_apks ?? []).length} selezionati
+                        </span>
+                      </div>
+                      <div className="panel-tight">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: 32 }} />
+                              <th>File APK</th>
+                              <th>Tipo</th>
+                              <th style={{ textAlign: "right" }}>Dimensione</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {inspection.apk_items.map((item) => {
+                              const checked = (options.selected_apks ?? []).includes(item.path);
+                              return (
+                                <tr key={item.path}>
+                                  <td>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        setOptions((o) => {
+                                          const cur = new Set(o.selected_apks ?? []);
+                                          if (e.target.checked) cur.add(item.path);
+                                          else cur.delete(item.path);
+                                          const arr = Array.from(cur);
+                                          return {
+                                            ...o,
+                                            selected_apks: arr,
+                                            selected_apk: arr[0] ?? null,
+                                          };
+                                        });
+                                      }}
+                                    />
+                                  </td>
+                                  <td className="mono" style={{ fontSize: 11.5 }}>{item.name}</td>
+                                  <td>
+                                    <span className={`badge ${item.is_base ? "badge-accent" : ""}`}>
+                                      {item.is_base ? "base" : "split / extra"}
+                                    </span>
+                                  </td>
+                                  <td className="mono tabular" style={{ textAlign: "right", fontSize: 11 }}>
+                                    {formatBytes(item.size_bytes)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Archive Entries Preview */}
+                  {inspection.archive_entries_preview && inspection.archive_entries_preview.length > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        className="deploy-collapsible-btn"
+                        onClick={() => setArchiveOpen((o) => !o)}
+                      >
+                        {archiveOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <span>Anteprima contenuto archivio ({inspection.archive_entries_preview.length} voci)</span>
+                      </button>
+                      {archiveOpen && (
+                        <pre className="deploy-log-box mono" style={{ marginTop: 6, maxHeight: 110 }}>
+                          {inspection.archive_entries_preview.join("\n")}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 2-Column Build Configuration + Granular ADB Options */}
+                  {inspection.target_type !== "web_static" && (
+                    <div className="deploy-config-grid">
+                      {/* Left: Build Config (if Gradle / Flutter / Web Project) */}
+                      {(inspection.target_type === "gradle_android" ||
+                        inspection.target_type === "flutter" ||
+                        inspection.target_type === "web_project") ? (
+                        <div className="col" style={{ gap: 7 }}>
+                          <span className="pane-title row" style={{ gap: 5 }}>
+                            <Wrench size={11} /> Configurazione Build
+                          </span>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={options.build_if_needed}
+                              onChange={(e) => setOptions((o) => ({ ...o, build_if_needed: e.target.checked }))}
+                            />
+                            <span>Compila prima del deploy</span>
+                          </label>
+                          {inspection.target_type !== "web_project" && (
+                            <div className="chip-row">
+                              {(["debug", "release"] as const).map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  className={`chip ${options.build_mode === m ? "active" : ""}`}
+                                  onClick={() => setOptions((o) => ({ ...o, build_mode: m }))}
+                                >
+                                  {m === "debug" ? "Debug" : "Release"}
+                                </button>
+                              ))}
+                              {inspection.project_meta?.build_variants.slice(0, 6).map((v) => (
+                                <button
+                                  key={v}
+                                  type="button"
+                                  className="chip mono"
+                                  onClick={() =>
+                                    setOptions((o) => ({
+                                      ...o,
+                                      build_mode: v.toLowerCase().includes("release")
+                                        ? "release"
+                                        : v.toLowerCase().includes("debug")
+                                        ? "debug"
+                                        : o.build_mode,
+                                      custom_build_command:
+                                        inspection.target_type === "flutter"
+                                          ? ["debug", "profile", "release"].includes(v.toLowerCase())
+                                            ? `build apk --${v.toLowerCase()}`
+                                            : `build apk --flavor ${v} --${o.build_mode ?? "debug"}`
+                                          : v.startsWith("assemble") || v.startsWith("bundle")
+                                          ? v
+                                          : `assemble${v.charAt(0).toUpperCase()}${v.slice(1)}${(o.build_mode ?? "debug") === "release" ? "Release" : "Debug"}`,
+                                    }))
+                                  }
+                                >
+                                  {v}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <input
+                            className="input input-sm mono"
+                            placeholder={
+                              inspection.target_type === "flutter"
+                                ? "Args custom (es. build apk --flavor prod --debug)"
+                                : inspection.target_type === "web_project"
+                                ? "Comando custom (default: run build)"
+                                : "Task Gradle custom (es. assembleDevDebug)"
+                            }
+                            value={options.custom_build_command ?? ""}
+                            onChange={(e) =>
+                              setOptions((o) => ({ ...o, custom_build_command: e.target.value }))
+                            }
+                          />
+                        </div>
+                      ) : (
+                        <div className="col" style={{ gap: 7 }}>
+                          <span className="pane-title">Pre-pulizia & Avvio</span>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={!!options.clear_data_before}
+                              onChange={(e) =>
+                                setOptions((o) => ({ ...o, clear_data_before: e.target.checked }))
+                              }
+                            />
+                            <span>Pulisci dati app prima (<code>pm clear</code>)</span>
+                          </label>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={!!options.uninstall_first}
+                              onChange={(e) =>
+                                setOptions((o) => ({ ...o, uninstall_first: e.target.checked }))
+                              }
+                            />
+                            <span>Disinstalla prima (fix firma diversa)</span>
+                          </label>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={options.auto_launch !== false}
+                              onChange={(e) =>
+                                setOptions((o) => ({ ...o, auto_launch: e.target.checked }))
+                              }
+                            />
+                            <span>Avvia automaticamente dopo l'installazione</span>
+                          </label>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={openLogcatAfter}
+                              onChange={(e) => setOpenLogcatAfter(e.target.checked)}
+                            />
+                            <span>Apri Logcat filtrato al termine</span>
+                          </label>
+                        </div>
+                      )}
+
+                      {/* Right: ADB Install Flags */}
+                      <div className="col" style={{ gap: 7 }}>
+                        <span className="pane-title">Flag ADB Install</span>
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={options.reinstall}
+                            onChange={(e) => setOptions((o) => ({ ...o, reinstall: e.target.checked }))}
+                          />
+                          <span>Reinstalla mantenendo dati (<code>-r</code>)</span>
+                        </label>
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={options.grant_permissions}
+                            onChange={(e) => setOptions((o) => ({ ...o, grant_permissions: e.target.checked }))}
+                          />
+                          <span>Concedi tutti i permessi runtime (<code>-g</code>)</span>
+                        </label>
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={options.allow_test_only !== false}
+                            onChange={(e) => setOptions((o) => ({ ...o, allow_test_only: e.target.checked }))}
+                          />
+                          <span>Consenti APK testOnly (<code>-t</code>)</span>
+                        </label>
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={options.allow_downgrade}
+                            onChange={(e) => setOptions((o) => ({ ...o, allow_downgrade: e.target.checked }))}
+                          />
+                          <span>Consenti downgrade versione (<code>-d</code>)</span>
+                        </label>
+                        {(inspection.target_type === "gradle_android" ||
+                          inspection.target_type === "flutter") && (
+                          <div className="row-wrap" style={{ gap: 12, paddingTop: 2 }}>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={!!options.clear_data_before}
+                                onChange={(e) => setOptions((o) => ({ ...o, clear_data_before: e.target.checked }))}
+                              />
+                              <span><code>pm clear</code></span>
+                            </label>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={!!options.uninstall_first}
+                                onChange={(e) => setOptions((o) => ({ ...o, uninstall_first: e.target.checked }))}
+                              />
+                              <span>Disinstalla prima</span>
+                            </label>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={openLogcatAfter}
+                                onChange={(e) => setOpenLogcatAfter(e.target.checked)}
+                              />
+                              <span>Logcat dopo</span>
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Launch Target & Action Bar */}
+                  <div className="row-wrap" style={{ gap: 8, paddingTop: 4 }}>
+                    {inspection.target_type !== "web_static" &&
+                    inspection.target_type !== "web_project" ? (
+                      <>
+                        <input
+                          className="input input-sm mono"
+                          style={{ flex: 1, minWidth: 200 }}
+                          placeholder="Package ID (es. com.example.app)"
+                          value={options.package_to_launch ?? ""}
+                          onChange={(e) =>
+                            setOptions((o) => ({ ...o, package_to_launch: e.target.value || null }))
+                          }
+                        />
+                        <input
+                          className="input input-sm mono"
+                          style={{ flex: 1, minWidth: 180 }}
+                          placeholder="Activity avvio (opz. es. .MainActivity)"
+                          value={options.launch_activity ?? ""}
+                          onChange={(e) =>
+                            setOptions((o) => ({ ...o, launch_activity: e.target.value }))
+                          }
+                        />
+                      </>
                     ) : (
                       <span style={{ flex: 1, fontSize: 11.5, color: "var(--text-muted)" }}>
-                        Avvierà un server locale effimero + <code>adb reverse</code> e aprirà il browser Android. Premi Stop in Console per chiuderlo.
+                        {inspection.target_type === "web_project"
+                          ? "Compila il progetto web, avvia il server locale + adb reverse e apre il browser Android."
+                          : "Avvierà un server locale effimero + adb reverse e aprirà il browser Android. Premi Stop in Console per chiuderlo."}
                       </span>
                     )}
                     <button
@@ -786,13 +1282,33 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                       type="button"
                       className="btn btn-primary"
                       disabled={deploying || !inspection.exists || activeDevice?.state !== "device"}
-                      onClick={handleDeploy}
+                      onClick={() => handleDeploy()}
                     >
                       <Play size={13} />
                       {deployBtnLabel}
                     </button>
                   </div>
                 </div>
+              )}
+
+              {/* Live 5-Step Pipeline Card */}
+              {activeDeployTaskId && (
+                <DeployPipelineCard
+                  taskId={activeDeployTaskId}
+                  onFinished={(ok) => {
+                    loadHistory();
+                    if (ok && openLogcatAfter && (options.package_to_launch || inspection?.detected_package)) {
+                      setLogSearch(options.package_to_launch || inspection?.detected_package || "");
+                      setTab("logcat");
+                    }
+                  }}
+                  onRetryWithPatch={(patch) => handleDeploy(patch)}
+                  onOpenLogcat={() => {
+                    setLogSearch(options.package_to_launch || inspection?.detected_package || "");
+                    setTab("logcat");
+                  }}
+                  onToast={onToast}
+                />
               )}
 
               {/* Recent Deploy History */}

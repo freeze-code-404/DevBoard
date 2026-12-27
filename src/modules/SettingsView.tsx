@@ -178,6 +178,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
           </label>
+          <label className="col" style={{ gap: 4, fontSize: 12 }}>
+            <span className="row-between">
+              <span>GitHub Token (opzionale — fallback REST API per Pull Requests)</span>
+              <span className="badge">{draft.github_token ? "Configurato" : "Non impostato"}</span>
+            </span>
+            <input
+              id="settings-github-token"
+              type="password"
+              className="input mono"
+              value={draft.github_token ?? ""}
+              onChange={(e) => setDraft({ ...draft, github_token: e.target.value })}
+              placeholder="ghp_… (non richiesto se usi `gh auth login`, mai incluso nei backup JSON)"
+            />
+          </label>
         </div>
 
         {/* Preferences */}

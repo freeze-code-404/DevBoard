@@ -44,6 +44,7 @@ export interface AppSettings {
   clipboard_watcher: boolean;
   clipboard_paused: boolean;
   mask_env_by_default: boolean;
+  github_token?: string;
 }
 
 export interface Bookmark {
@@ -119,6 +120,200 @@ export interface ProjectInfo {
   last_opened_at?: number | null;
   last_modified_at?: number | null;
   has_env: boolean;
+}
+
+export interface LanguageStat {
+  name: string;
+  files: number;
+  lines: number;
+  bytes: number;
+  percent: number;
+  color: string;
+}
+
+export interface FolderStat {
+  name: string;
+  path: string;
+  files: number;
+  lines: number;
+  bytes: number;
+  kind: string;
+  children: string[];
+}
+
+export interface ArchNode {
+  id: string;
+  label: string;
+  subtitle: string;
+  layer: "entry" | "frontend" | "desktop" | "backend" | "core" | "data" | "infra" | string;
+  metric: string;
+  path: string;
+}
+
+export interface ArchEdge {
+  from: string;
+  to: string;
+  label: string;
+}
+
+export interface DepSummary {
+  ecosystem: string;
+  direct: number;
+  dev: number;
+}
+
+export interface WeeklyActivity {
+  week_label: string;
+  commits: number;
+}
+
+export interface DailyActivity {
+  date: string;
+  count: number;
+}
+
+export interface AuthorStat {
+  name: string;
+  commits: number;
+  percent: number;
+}
+
+export interface ProjectAnalytics {
+  project_name: string;
+  total_files: number;
+  total_lines: number;
+  total_bytes: number;
+  languages: LanguageStat[];
+  top_folders: FolderStat[];
+  architecture_nodes: ArchNode[];
+  architecture_edges: ArchEdge[];
+  manifest_deps: DepSummary[];
+  activity_weeks: WeeklyActivity[];
+  activity_days: DailyActivity[];
+  contributors: AuthorStat[];
+  total_commits: number;
+}
+
+export interface GitGraphCommit {
+  full_hash: string;
+  hash: string;
+  parents: string[];
+  refs: string[];
+  message: string;
+  author: string;
+  email: string;
+  timestamp: number;
+  is_unpushed: boolean;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  is_current: boolean;
+  is_remote: boolean;
+  last_hash: string;
+  last_msg: string;
+}
+
+export interface GitGraphResponse {
+  branch: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  remote_url: string;
+  commits: GitGraphCommit[];
+  branches: GitBranchInfo[];
+  tags: string[];
+  stashes: string[];
+  staged: GitFileChange[];
+  unstaged: GitFileChange[];
+  untracked: GitFileChange[];
+}
+
+export interface GitDiffFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+  status: string;
+}
+
+export interface GitCommitDetail {
+  full_hash: string;
+  hash: string;
+  subject: string;
+  body: string;
+  author: string;
+  email: string;
+  timestamp: number;
+  parents: string[];
+  files: GitDiffFileStat[];
+  diff_preview: string;
+  diff_truncated: boolean;
+}
+
+export interface PrCheckRun {
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+}
+
+export interface PrComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+}
+
+export interface PullRequestSummary {
+  number: number;
+  title: string;
+  state: "OPEN" | "CLOSED" | "MERGED" | string;
+  is_draft: boolean;
+  author: string;
+  head_branch: string;
+  base_branch: string;
+  url: string;
+  created_at: string;
+  updated_at: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  review_decision: string;
+  mergeable: string;
+  checks_summary: "pass" | "fail" | "pending" | "none" | string;
+}
+
+export interface PullRequestDetail {
+  summary: PullRequestSummary;
+  body: string;
+  comments: PrComment[];
+  files: GitDiffFileStat[];
+  commits: GitCommitBrief[];
+  checks: PrCheckRun[];
+  diff_preview: string;
+  diff_truncated: boolean;
+}
+
+export interface PrCenterStatus {
+  provider: "gh" | "api" | "none" | string;
+  gh_available: boolean;
+  gh_authenticated: boolean;
+  has_token: boolean;
+  repo_slug: string | null;
+  current_branch: string;
+  default_branch: string;
+  local_branches: string[];
+  pull_requests: PullRequestSummary[];
+  error: string | null;
+}
+
+export interface CreatePrRequest {
+  title: string;
+  body: string;
+  base: string;
+  head: string;
+  draft: boolean;
+  push_first: boolean;
 }
 
 export interface ProcessBrief {
@@ -211,6 +406,59 @@ export interface AdbStatus {
   error: string | null;
 }
 
+export interface ApkMetadata {
+  package_name: string | null;
+  app_label: string | null;
+  version_name: string | null;
+  version_code: string | null;
+  min_sdk: number | null;
+  target_sdk: number | null;
+  launchable_activity: string | null;
+  permissions: string[];
+  dangerous_permissions: string[];
+  native_abis: string[];
+  signing_schemes: string[];
+  dex_count: number;
+  entry_count: number;
+  has_resources: boolean;
+  is_debuggable: boolean | null;
+}
+
+export interface ApkArtifactItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  abis: string[];
+  is_base: boolean;
+}
+
+export interface ProjectDeployMeta {
+  build_system: string;
+  framework: string;
+  build_variants: string[];
+  default_task: string;
+  min_sdk: number | null;
+  target_sdk: number | null;
+  version_name: string | null;
+  version_code: string | null;
+  permissions: string[];
+  tool_available: boolean;
+  tool_hint: string;
+}
+
+export interface DeployCompatibilityCheck {
+  compatible: boolean;
+  device_sdk: number | null;
+  device_abi: string;
+  installed_version_name: string | null;
+  installed_version_code: string | null;
+  is_already_installed: boolean;
+  is_downgrade: boolean;
+  issues: string[];
+  warnings: string[];
+  notes: string[];
+}
+
 export interface DeployTargetInspection {
   path: string;
   exists: boolean;
@@ -230,6 +478,11 @@ export interface DeployTargetInspection {
   detected_package?: string | null;
   recommended_action: string;
   summary: string;
+  apk_meta?: ApkMetadata | null;
+  apk_items?: ApkArtifactItem[];
+  project_meta?: ProjectDeployMeta | null;
+  archive_entries_preview?: string[];
+  warnings?: string[];
 }
 
 export interface DeployOptions {
@@ -239,6 +492,14 @@ export interface DeployOptions {
   selected_apk: string | null;
   package_to_launch: string | null;
   build_if_needed: boolean;
+  allow_test_only?: boolean;
+  clear_data_before?: boolean;
+  uninstall_first?: boolean;
+  build_mode?: "debug" | "release" | string;
+  custom_build_command?: string | null;
+  auto_launch?: boolean;
+  launch_activity?: string | null;
+  selected_apks?: string[];
 }
 
 export interface DeployHistoryEntry {

@@ -22,14 +22,24 @@ import {
   Download,
   Archive,
   Copy,
+  Layers,
+  GitPullRequest,
+  LayoutGrid,
 } from "lucide-react";
 import type { GitDetails, ProjectInfo, ProjectMeta, RunPreset } from "../lib/types";
 import { backend, copyText, formatRelativeTime } from "../lib/backend";
+import { ProjectSchematic } from "../components/ProjectSchematic";
+import { GitGraphPanel } from "../components/GitGraphPanel";
+import { PullRequestsPanel } from "../components/PullRequestsPanel";
+
+export type ProjectSubTab = "overview" | "schematic" | "git" | "prs";
 
 interface ProjectsViewProps {
   projects: ProjectInfo[];
   manualProjects: string[];
   selectedPath: string | null;
+  initialSubTab?: ProjectSubTab | null;
+  onConsumeSubTab?: () => void;
   onSelectPath: (path: string) => void;
   onRefresh: () => void;
   onAddRoot: () => void;
@@ -38,6 +48,7 @@ interface ProjectsViewProps {
   onRunTask: (label: string, command: string, cwd: string) => void;
   onOpenEnv: (projectPath: string) => void;
   onDeployFolder: (projectPath: string) => void;
+  onOpenSettings?: () => void;
   onToast: (kind: "success" | "error" | "info", text: string) => void;
 }
 
@@ -45,6 +56,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   projects,
   manualProjects,
   selectedPath,
+  initialSubTab,
+  onConsumeSubTab,
   onSelectPath,
   onRefresh,
   onAddRoot,
@@ -53,8 +66,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   onRunTask,
   onOpenEnv,
   onDeployFolder,
+  onOpenSettings,
   onToast,
 }) => {
+  const [subTab, setSubTab] = useState<ProjectSubTab>("overview");
   const [query, setQuery] = useState("");
   const [filterDirty, setFilterDirty] = useState(false);
   const [noteDraft, setNoteDraft] = useState<Record<string, string>>({});
@@ -62,6 +77,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [newPresetCmd, setNewPresetCmd] = useState("");
   const [newBmLabel, setNewBmLabel] = useState("");
   const [newBmUrl, setNewBmUrl] = useState("");
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+      onConsumeSubTab?.();
+    }
+  }, [initialSubTab]);
 
   // Live Git Inspector state
   const [gitOpen, setGitOpen] = useState(false);
@@ -362,7 +384,77 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               </div>
             </div>
 
+            <div className="tabs">
+              <button
+                id="proj-tab-overview"
+                type="button"
+                className={`tab-btn ${subTab === "overview" ? "active" : ""}`}
+                onClick={() => setSubTab("overview")}
+              >
+                <LayoutGrid size={13} /> Panoramica
+              </button>
+              <button
+                id="proj-tab-schematic"
+                type="button"
+                className={`tab-btn ${subTab === "schematic" ? "active" : ""}`}
+                onClick={() => setSubTab("schematic")}
+              >
+                <Layers size={13} /> Schemi & Metriche
+              </button>
+              {active.git.is_repo && (
+                <>
+                  <button
+                    id="proj-tab-git"
+                    type="button"
+                    className={`tab-btn ${subTab === "git" ? "active" : ""}`}
+                    onClick={() => setSubTab("git")}
+                  >
+                    <GitBranch size={13} /> Git, Commit & Push
+                    {active.git.dirty_count + active.git.untracked_count > 0 && (
+                      <span className="badge badge-warning" style={{ marginLeft: 2, padding: "0 5px", fontSize: 10 }}>
+                        {active.git.dirty_count + active.git.untracked_count}
+                      </span>
+                    )}
+                    {active.git.ahead > 0 && (
+                      <span className="badge badge-accent" style={{ marginLeft: 2, padding: "0 5px", fontSize: 10 }}>
+                        ↑{active.git.ahead}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    id="proj-tab-prs"
+                    type="button"
+                    className={`tab-btn ${subTab === "prs" ? "active" : ""}`}
+                    onClick={() => setSubTab("prs")}
+                  >
+                    <GitPullRequest size={13} /> Pull Requests
+                  </button>
+                </>
+              )}
+            </div>
+
             <div className="detail-scroll col" style={{ gap: 16 }}>
+              {subTab === "schematic" ? (
+                <ProjectSchematic
+                  projectPath={active.path}
+                  projectName={active.name}
+                  onToast={onToast}
+                />
+              ) : subTab === "git" && active.git.is_repo ? (
+                <GitGraphPanel
+                  projectPath={active.path}
+                  onRepoChanged={onRefresh}
+                  onToast={onToast}
+                />
+              ) : subTab === "prs" && active.git.is_repo ? (
+                <PullRequestsPanel
+                  projectPath={active.path}
+                  onRepoChanged={onRefresh}
+                  onOpenSettings={() => onOpenSettings?.()}
+                  onToast={onToast}
+                />
+              ) : (
+              <>
               {/* Git Status Strip + Expandable Live Git Inspector */}
               {active.git.is_repo && (
                 <div className="panel-tight">
@@ -732,6 +824,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   </button>
                 </div>
               </div>
+              </>
+              )}
             </div>
           </>
         )}

@@ -17,6 +17,8 @@ pub struct AppSettings {
     pub clipboard_watcher: bool,
     pub clipboard_paused: bool,
     pub mask_env_by_default: bool,
+    #[serde(default)]
+    pub github_token: String,
 }
 
 impl Default for AppSettings {
@@ -42,6 +44,7 @@ impl Default for AppSettings {
             clipboard_watcher: true,
             clipboard_paused: false,
             mask_env_by_default: true,
+            github_token: String::new(),
         }
     }
 }
@@ -333,10 +336,12 @@ impl Storage {
     }
 
     pub fn export_backup(&self) -> DevBoardBackup {
+        let mut settings = self.load_settings();
+        settings.github_token = String::new();
         DevBoardBackup {
             version: 1,
             exported_at: Utc::now().timestamp(),
-            settings: self.load_settings(),
+            settings,
             projects_meta: self.load_projects_meta(),
             snippets: self.load_snippets(),
             scratchpads: self.load_scratchpads(),
@@ -346,7 +351,11 @@ impl Storage {
     }
 
     pub fn import_backup(&self, backup: &DevBoardBackup) -> Result<(), String> {
-        self.save_settings(&backup.settings)?;
+        let mut settings = backup.settings.clone();
+        if settings.github_token.is_empty() {
+            settings.github_token = self.load_settings().github_token;
+        }
+        self.save_settings(&settings)?;
         self.save_projects_meta(&backup.projects_meta)?;
         self.save_snippets(&backup.snippets)?;
         self.save_scratchpads(&backup.scratchpads)?;

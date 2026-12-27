@@ -9,6 +9,7 @@ use devboard_core::{
     cleaner, clipboard,
     devices::{self, DeployOptions},
     docker, env_inspector, network, os, ports, projects,
+    pull_requests::{self, CreatePrRequest},
     storage::{
         AppSettings, DevBoardBackup, KeyValuePair, ProjectMeta, SavedHttpRequest, ScratchpadTab,
         Snippet,
@@ -232,6 +233,219 @@ async fn project_git_action(Json(req): Json<GitActionReq>) -> impl IntoResponse 
     }
 }
 
+async fn project_analytics(Query(q): Query<GitDetailsQuery>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || projects::get_project_analytics(&q.path))
+        .await
+        .unwrap();
+    match res {
+        Ok(data) => (StatusCode::OK, Json(serde_json::to_value(data).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitGraphQuery {
+    path: String,
+    limit: Option<usize>,
+}
+
+async fn project_git_graph(Query(q): Query<GitGraphQuery>) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(60);
+    let res = tokio::task::spawn_blocking(move || projects::get_git_graph(&q.path, limit))
+        .await
+        .unwrap();
+    match res {
+        Ok(data) => (StatusCode::OK, Json(serde_json::to_value(data).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitCommitQuery {
+    path: String,
+    hash: String,
+}
+
+async fn project_git_commit_detail(Query(q): Query<GitCommitQuery>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || projects::get_commit_detail(&q.path, &q.hash))
+        .await
+        .unwrap();
+    match res {
+        Ok(data) => (StatusCode::OK, Json(serde_json::to_value(data).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitDiffQuery {
+    path: String,
+    file_path: Option<String>,
+    staged: Option<bool>,
+}
+
+async fn project_git_diff(Query(q): Query<GitDiffQuery>) -> impl IntoResponse {
+    let staged = q.staged.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || {
+        projects::get_working_diff(&q.path, q.file_path.as_deref(), staged)
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(diff) => (StatusCode::OK, Json(json!({ "diff": diff }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitStageReq {
+    path: String,
+    action: String,
+    file_path: Option<String>,
+}
+
+async fn project_git_stage(Json(req): Json<GitStageReq>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        projects::git_stage_action(&req.path, &req.action, req.file_path.as_deref())
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitCommitReq {
+    path: String,
+    message: String,
+    stage_all: Option<bool>,
+}
+
+async fn project_git_commit(Json(req): Json<GitCommitReq>) -> impl IntoResponse {
+    let stage_all = req.stage_all.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || {
+        projects::git_commit(&req.path, &req.message, stage_all)
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitPushReq {
+    path: String,
+    set_upstream: Option<bool>,
+    force_with_lease: Option<bool>,
+}
+
+async fn project_git_push(Json(req): Json<GitPushReq>) -> impl IntoResponse {
+    let set_up = req.set_upstream.unwrap_or(false);
+    let fwl = req.force_with_lease.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || projects::git_push(&req.path, set_up, fwl))
+        .await
+        .unwrap();
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitBranchReq {
+    path: String,
+    branch_name: String,
+    checkout: Option<bool>,
+}
+
+async fn project_git_branch(Json(req): Json<GitBranchReq>) -> impl IntoResponse {
+    let co = req.checkout.unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || {
+        projects::git_create_branch(&req.path, &req.branch_name, co)
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PrListQuery {
+    path: String,
+    state: Option<String>,
+}
+
+async fn project_prs_list(
+    State(state): State<AppState>,
+    Query(q): Query<PrListQuery>,
+) -> impl IntoResponse {
+    let pr_state = q.state.unwrap_or_else(|| "open".into());
+    Json(pull_requests::list_pull_requests(&state.storage, &q.path, &pr_state).await)
+}
+
+#[derive(Deserialize)]
+struct PrDetailQuery {
+    path: String,
+    number: u64,
+}
+
+async fn project_prs_detail(
+    State(state): State<AppState>,
+    Query(q): Query<PrDetailQuery>,
+) -> impl IntoResponse {
+    match pull_requests::get_pull_request_detail(&state.storage, &q.path, q.number).await {
+        Ok(d) => (StatusCode::OK, Json(serde_json::to_value(d).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PrCreateBody {
+    path: String,
+    req: CreatePrRequest,
+}
+
+async fn project_prs_create(
+    State(state): State<AppState>,
+    Json(body): Json<PrCreateBody>,
+) -> impl IntoResponse {
+    match pull_requests::create_pull_request(&state.storage, &body.path, body.req).await {
+        Ok(pr) => (StatusCode::OK, Json(serde_json::to_value(pr).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PrActionReq {
+    path: String,
+    number: u64,
+    action: String,
+    body: Option<String>,
+}
+
+async fn project_prs_action(
+    State(state): State<AppState>,
+    Json(req): Json<PrActionReq>,
+) -> impl IntoResponse {
+    match pull_requests::pr_action(
+        &state.storage,
+        &req.path,
+        req.number,
+        &req.action,
+        req.body.as_deref(),
+    )
+    .await
+    {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => err_resp(e),
+    }
+}
+
 // Runner Tasks
 #[derive(Deserialize)]
 struct RunTaskReq {
@@ -326,6 +540,28 @@ async fn inspect_target(Json(req): Json<InspectTargetReq>) -> impl IntoResponse 
         .await
         .unwrap();
     Json(res)
+}
+
+#[derive(Deserialize)]
+struct CompatibilityReq {
+    serial: String,
+    target_path: String,
+}
+
+async fn device_compatibility(
+    State(state): State<AppState>,
+    Json(req): Json<CompatibilityReq>,
+) -> impl IntoResponse {
+    let custom_adb = state.storage.load_settings().adb_path;
+    let res = tokio::task::spawn_blocking(move || {
+        devices::check_deploy_compatibility(&custom_adb, &req.serial, &req.target_path)
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(c) => (StatusCode::OK, Json(serde_json::to_value(c).unwrap())),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -875,6 +1111,17 @@ async fn main() {
         .route("/projects/meta", post(save_project_meta))
         .route("/projects/git", get(project_git_details))
         .route("/projects/git/action", post(project_git_action))
+        .route("/projects/analytics", get(project_analytics))
+        .route("/projects/git/graph", get(project_git_graph))
+        .route("/projects/git/commit", get(project_git_commit_detail).post(project_git_commit))
+        .route("/projects/git/diff", get(project_git_diff))
+        .route("/projects/git/stage", post(project_git_stage))
+        .route("/projects/git/push", post(project_git_push))
+        .route("/projects/git/branch", post(project_git_branch))
+        .route("/projects/prs", get(project_prs_list))
+        .route("/projects/prs/detail", get(project_prs_detail))
+        .route("/projects/prs/create", post(project_prs_create))
+        .route("/projects/prs/action", post(project_prs_action))
         .route("/tasks", get(list_tasks))
         .route("/tasks/start", post(start_task))
         .route("/tasks/logs", get(task_logs))
@@ -883,6 +1130,7 @@ async fn main() {
         .route("/devices", get(list_devices))
         .route("/devices/restart-adb", post(restart_adb))
         .route("/devices/inspect", post(inspect_target))
+        .route("/devices/compatibility", post(device_compatibility))
         .route("/devices/upload-inspect", post(upload_and_inspect).layer(DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/devices/deploy", post(deploy_target))
         .route("/devices/history", get(deploy_history))

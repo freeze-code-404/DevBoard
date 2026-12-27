@@ -7,7 +7,7 @@ import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { PathPickerModal } from "./components/PathPickerModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastContainer } from "./components/ToastContainer";
-import { ProjectsView } from "./modules/ProjectsView";
+import { ProjectsView, type ProjectSubTab } from "./modules/ProjectsView";
 import { PortsView } from "./modules/PortsView";
 import { DeviceLabView } from "./modules/DeviceLabView";
 import { ToolboxView } from "./modules/ToolboxView";
@@ -91,6 +91,7 @@ export default function App() {
   const [httpIncomingCurl, setHttpIncomingCurl] = useState<string | null>(null);
   const [envIncomingProject, setEnvIncomingProject] = useState<string | null>(null);
   const [deviceIncomingPath, setDeviceIncomingPath] = useState<string | null>(null);
+  const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab | null>(null);
 
   // Path picker modal state (for browser mode)
   const [pathPicker, setPathPicker] = useState<{
@@ -392,6 +393,8 @@ export default function App() {
                 projects={projects}
                 manualProjects={settings.manual_projects}
                 selectedPath={selectedProjectPath}
+                initialSubTab={projectSubTab}
+                onConsumeSubTab={() => setProjectSubTab(null)}
                 onSelectPath={setSelectedProjectPath}
                 onRefresh={refreshProjects}
                 onAddRoot={addRootFolder}
@@ -406,6 +409,7 @@ export default function App() {
                   setDeviceIncomingPath(p);
                   setActiveModule("devices");
                 }}
+                onOpenSettings={() => setActiveModule("settings")}
                 onToast={toast}
               />
             )}
@@ -570,6 +574,10 @@ export default function App() {
         onNavigate={setActiveModule}
         onOpenProject={(path) => {
           setSelectedProjectPath(path);
+          setActiveModule("projects");
+        }}
+        onOpenProjectSubTab={(tab) => {
+          setProjectSubTab(tab);
           setActiveModule("projects");
         }}
         onOpenToolboxTool={(tool) => {

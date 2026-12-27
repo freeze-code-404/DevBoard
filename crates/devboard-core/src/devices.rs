@@ -42,6 +42,63 @@ pub struct AndroidDevice {
     pub raw_info: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApkMetadata {
+    pub package_name: Option<String>,
+    pub app_label: Option<String>,
+    pub version_name: Option<String>,
+    pub version_code: Option<String>,
+    pub min_sdk: Option<u32>,
+    pub target_sdk: Option<u32>,
+    pub launchable_activity: Option<String>,
+    pub permissions: Vec<String>,
+    pub dangerous_permissions: Vec<String>,
+    pub native_abis: Vec<String>,
+    pub signing_schemes: Vec<String>,
+    pub dex_count: usize,
+    pub entry_count: usize,
+    pub has_resources: bool,
+    pub is_debuggable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApkArtifactItem {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub abis: Vec<String>,
+    pub is_base: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectDeployMeta {
+    pub build_system: String,
+    pub framework: String,
+    pub build_variants: Vec<String>,
+    pub default_task: String,
+    pub min_sdk: Option<u32>,
+    pub target_sdk: Option<u32>,
+    pub version_name: Option<String>,
+    pub version_code: Option<String>,
+    pub permissions: Vec<String>,
+    pub tool_available: bool,
+    pub tool_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployCompatibilityCheck {
+    pub compatible: bool,
+    pub device_sdk: Option<u32>,
+    pub device_abi: String,
+    pub installed_version_name: Option<String>,
+    pub installed_version_code: Option<String>,
+    pub is_already_installed: bool,
+    pub is_downgrade: bool,
+    pub issues: Vec<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployTargetInspection {
     pub path: String,
@@ -54,6 +111,24 @@ pub struct DeployTargetInspection {
     pub detected_package: Option<String>,
     pub recommended_action: String,
     pub summary: String,
+    #[serde(default)]
+    pub apk_meta: Option<ApkMetadata>,
+    #[serde(default)]
+    pub apk_items: Vec<ApkArtifactItem>,
+    #[serde(default)]
+    pub project_meta: Option<ProjectDeployMeta>,
+    #[serde(default)]
+    pub archive_entries_preview: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_build_mode() -> String {
+    "debug".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +139,22 @@ pub struct DeployOptions {
     pub selected_apk: Option<String>,
     pub package_to_launch: Option<String>,
     pub build_if_needed: bool,
+    #[serde(default = "default_true")]
+    pub allow_test_only: bool,
+    #[serde(default)]
+    pub clear_data_before: bool,
+    #[serde(default)]
+    pub uninstall_first: bool,
+    #[serde(default = "default_build_mode")]
+    pub build_mode: String,
+    #[serde(default)]
+    pub custom_build_command: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_launch: bool,
+    #[serde(default)]
+    pub launch_activity: Option<String>,
+    #[serde(default)]
+    pub selected_apks: Vec<String>,
 }
 
 impl Default for DeployOptions {
@@ -75,6 +166,14 @@ impl Default for DeployOptions {
             selected_apk: None,
             package_to_launch: None,
             build_if_needed: true,
+            allow_test_only: true,
+            clear_data_before: false,
+            uninstall_first: false,
+            build_mode: "debug".into(),
+            custom_build_command: None,
+            auto_launch: true,
+            launch_activity: None,
+            selected_apks: vec![],
         }
     }
 }
@@ -453,6 +552,504 @@ fn looks_like_split_apks(apks: &[String]) -> bool {
     })
 }
 
+const DANGEROUS_PERMS: &[&str] = &[
+    "CAMERA",
+    "RECORD_AUDIO",
+    "ACCESS_FINE_LOCATION",
+    "ACCESS_COARSE_LOCATION",
+    "ACCESS_BACKGROUND_LOCATION",
+    "READ_CONTACTS",
+    "WRITE_CONTACTS",
+    "READ_EXTERNAL_STORAGE",
+    "WRITE_EXTERNAL_STORAGE",
+    "READ_MEDIA_IMAGES",
+    "READ_MEDIA_VIDEO",
+    "POST_NOTIFICATIONS",
+    "CALL_PHONE",
+    "READ_SMS",
+    "SEND_SMS",
+    "READ_PHONE_STATE",
+    "BLUETOOTH_CONNECT",
+    "BLUETOOTH_SCAN",
+];
+
+fn is_dangerous_permission(perm: &str) -> bool {
+    let short = perm.rsplit('.').next().unwrap_or(perm);
+    DANGEROUS_PERMS.contains(&short)
+}
+
+fn has_apk_sig_block_v2(apk_path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(apk_path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    let window = len.min(131_072);
+    if f.seek(SeekFrom::End(-(window as i64))).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(window as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let magic = b"APK Sig Block 42";
+    buf.windows(magic.len()).any(|w| w == magic)
+}
+
+pub(crate) fn inspect_apk_zip_structure(apk: &Path) -> ApkMetadata {
+    let mut meta = ApkMetadata::default();
+    let mut abis = std::collections::BTreeSet::new();
+    let mut has_v1 = false;
+
+    if let Ok(file) = std::fs::File::open(apk) {
+        if let Ok(mut archive) = zip::ZipArchive::new(file) {
+            meta.entry_count = archive.len();
+            for i in 0..archive.len() {
+                let Ok(entry) = archive.by_index(i) else {
+                    continue;
+                };
+                let name = entry.name();
+                let lower = name.to_lowercase();
+                if lower.ends_with(".dex") && !lower.contains('/') {
+                    meta.dex_count += 1;
+                } else if lower == "resources.arsc" {
+                    meta.has_resources = true;
+                } else if let Some(rest) = name.strip_prefix("lib/") {
+                    if let Some((abi, file_part)) = rest.split_once('/') {
+                        if file_part.ends_with(".so") && !abi.is_empty() {
+                            abis.insert(abi.to_string());
+                        }
+                    }
+                } else if lower.starts_with("meta-inf/")
+                    && (lower.ends_with(".rsa") || lower.ends_with(".dsa") || lower.ends_with(".ec"))
+                {
+                    has_v1 = true;
+                }
+            }
+        }
+    }
+
+    meta.native_abis = abis.into_iter().collect();
+    if has_v1 {
+        meta.signing_schemes.push("v1 (JAR)".into());
+    }
+    if has_apk_sig_block_v2(apk) {
+        meta.signing_schemes.push("v2/v3 (APK Sig Block)".into());
+    }
+    meta
+}
+
+pub(crate) fn parse_aapt2_badging(output: &str, meta: &mut ApkMetadata) {
+    let pkg_re = Regex::new(r#"package:\s*name='([^']+)'.*?versionCode='([^']*)'.*?versionName='([^']*)'"#).unwrap();
+    let sdk_re = Regex::new(r#"sdkVersion:'(\d+)'"#).unwrap();
+    let target_re = Regex::new(r#"targetSdkVersion:'(\d+)'"#).unwrap();
+    let label_re = Regex::new(r#"(?m)^application-label:'([^']+)'"#).unwrap();
+    let launch_re = Regex::new(r#"launchable-activity:\s*name='([^']+)'"#).unwrap();
+    let perm_re = Regex::new(r#"uses-permission:\s*name='([^']+)'"#).unwrap();
+    let native_re = Regex::new(r#"native-code:\s*(.+)$"#).unwrap();
+    let quoted_re = Regex::new(r#"'([^']+)'"#).unwrap();
+
+    if let Some(cap) = pkg_re.captures(output) {
+        meta.package_name = Some(cap[1].to_string());
+        if !cap[2].is_empty() {
+            meta.version_code = Some(cap[2].to_string());
+        }
+        if !cap[3].is_empty() {
+            meta.version_name = Some(cap[3].to_string());
+        }
+    }
+    if let Some(cap) = sdk_re.captures(output) {
+        meta.min_sdk = cap[1].parse().ok();
+    }
+    if let Some(cap) = target_re.captures(output) {
+        meta.target_sdk = cap[1].parse().ok();
+    }
+    if let Some(cap) = label_re.captures(output) {
+        meta.app_label = Some(cap[1].to_string());
+    }
+    if let Some(cap) = launch_re.captures(output) {
+        meta.launchable_activity = Some(cap[1].to_string());
+    }
+    if output.contains("application-debuggable") {
+        meta.is_debuggable = Some(true);
+    }
+
+    let mut perms_set = std::collections::BTreeSet::new();
+    for cap in perm_re.captures_iter(output) {
+        perms_set.insert(cap[1].to_string());
+    }
+    meta.permissions = perms_set.into_iter().collect();
+    meta.dangerous_permissions = meta
+        .permissions
+        .iter()
+        .filter(|p| is_dangerous_permission(p))
+        .cloned()
+        .collect();
+
+    if meta.native_abis.is_empty() {
+        for line in output.lines() {
+            if let Some(cap) = native_re.captures(line) {
+                meta.native_abis = quoted_re
+                    .captures_iter(&cap[1])
+                    .map(|c| c[1].to_string())
+                    .collect();
+                break;
+            }
+        }
+    }
+}
+
+fn inspect_apk_full(apk: &Path) -> ApkMetadata {
+    let mut meta = inspect_apk_zip_structure(apk);
+    if let Some(aapt2) = detect_aapt2() {
+        if let Ok(out) = command_no_window(&aapt2.to_string_lossy())
+            .args(["dump", "badging", &apk.to_string_lossy()])
+            .output()
+        {
+            if out.status.success() {
+                parse_aapt2_badging(&String::from_utf8_lossy(&out.stdout), &mut meta);
+            }
+        }
+    }
+    if meta.package_name.is_none() {
+        meta.package_name = detect_package_from_apk(apk);
+    }
+    meta
+}
+
+fn inspect_single_apk_from_zip(zip_path: &Path, entry_name: &str) -> Option<ApkMetadata> {
+    let file = std::fs::File::open(zip_path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut entry = archive.by_name(entry_name).ok()?;
+    let tmp = std::env::temp_dir().join(format!("devboard-insp-{}.apk", Uuid::new_v4().simple()));
+    let mut out = std::fs::File::create(&tmp).ok()?;
+    std::io::copy(&mut entry, &mut out).ok()?;
+    drop(out);
+    let meta = inspect_apk_full(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    Some(meta)
+}
+
+fn inspect_gradle_or_flutter_meta(dir: &Path, is_flutter: bool) -> ProjectDeployMeta {
+    let mut meta = ProjectDeployMeta {
+        build_system: if is_flutter { "Flutter / Gradle".into() } else { "Gradle".into() },
+        framework: if is_flutter { "Flutter (Dart)".into() } else { "Android Native".into() },
+        default_task: if is_flutter {
+            "build apk --debug".into()
+        } else {
+            "assembleDebug".into()
+        },
+        ..Default::default()
+    };
+
+    if is_flutter {
+        let bin = if cfg!(target_os = "windows") { "flutter.bat" } else { "flutter" };
+        meta.tool_available = find_executable(bin).is_some() || find_executable("flutter").is_some();
+        meta.tool_hint = if meta.tool_available {
+            "Flutter CLI rilevato".into()
+        } else {
+            "Flutter CLI non trovato nel PATH".into()
+        };
+        if let Ok(pubspec) = std::fs::read_to_string(dir.join("pubspec.yaml")) {
+            if let Ok(re) = Regex::new(r#"(?m)^version:\s*([^\s+#]+)(?:\+(\d+))?"#) {
+                if let Some(cap) = re.captures(&pubspec) {
+                    meta.version_name = Some(cap[1].to_string());
+                    meta.version_code = cap.get(2).map(|m| m.as_str().to_string());
+                }
+            }
+        }
+        meta.build_variants = vec!["debug".into(), "profile".into(), "release".into()];
+    } else {
+        let has_gradlew = dir.join("gradlew").exists() || dir.join("gradlew.bat").exists();
+        meta.tool_available = has_gradlew;
+        meta.tool_hint = if has_gradlew {
+            "Gradle wrapper (gradlew) pronto".into()
+        } else {
+            "gradlew non trovato nella cartella progetto".into()
+        };
+    }
+
+    let gradle_candidates = [
+        dir.join("app/build.gradle.kts"),
+        dir.join("app/build.gradle"),
+        dir.join("android/app/build.gradle.kts"),
+        dir.join("android/app/build.gradle"),
+    ];
+    for g in gradle_candidates {
+        let Ok(raw) = std::fs::read_to_string(&g) else {
+            continue;
+        };
+        if let Some(cap) = Regex::new(r#"minSdk(?:Version)?\s*[= ]?\s*(\d+)"#).ok().and_then(|r| r.captures(&raw)) {
+            meta.min_sdk = cap[1].parse().ok();
+        }
+        if let Some(cap) = Regex::new(r#"targetSdk(?:Version)?\s*[= ]?\s*(\d+)"#).ok().and_then(|r| r.captures(&raw)) {
+            meta.target_sdk = cap[1].parse().ok();
+        }
+        if meta.version_name.is_none() {
+            if let Some(cap) = Regex::new(r#"versionName\s*=?\s*["']([^"']+)["']"#).ok().and_then(|r| r.captures(&raw)) {
+                meta.version_name = Some(cap[1].to_string());
+            }
+        }
+        if meta.version_code.is_none() {
+            if let Some(cap) = Regex::new(r#"versionCode\s*=?\s*(\d+)"#).ok().and_then(|r| r.captures(&raw)) {
+                meta.version_code = Some(cap[1].to_string());
+            }
+        }
+        // Detect productFlavors block using balanced braces so nested flavor blocks are preserved
+        if let Some(pf_re) = Regex::new(r#"productFlavors\s*\{"#).ok() {
+            if let Some(m) = pf_re.find(&raw) {
+                let tail = &raw[m.end()..];
+                let mut depth = 1i32;
+                let mut end_idx = tail.len();
+                for (bi, ch) in tail.char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_idx = bi;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let flav_body = &tail[..end_idx];
+                let mut flavors = Vec::new();
+                for pat in [
+                    r#"(?:create|register)\s*\(\s*["']([A-Za-z0-9_]+)["']\s*\)"#,
+                    r#"(?m)^\s*([A-Za-z][A-Za-z0-9_]*)\s*\{"#,
+                ] {
+                    if let Ok(fr) = Regex::new(pat) {
+                        for fc in fr.captures_iter(flav_body) {
+                            let name = fc[1].to_string();
+                            if !["register", "create", "getByName", "named", "dimension", "all", "configureEach"]
+                                .contains(&name.as_str())
+                                && !flavors.contains(&name)
+                            {
+                                flavors.push(name);
+                            }
+                        }
+                    }
+                }
+                if !flavors.is_empty() && !is_flutter {
+                    let mut variants = Vec::new();
+                    for fl in flavors {
+                        let cap_fl = {
+                            let mut c = fl.chars();
+                            match c.next() {
+                                Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                                None => fl,
+                            }
+                        };
+                        variants.push(format!("assemble{cap_fl}Debug"));
+                        variants.push(format!("assemble{cap_fl}Release"));
+                    }
+                    meta.build_variants = variants;
+                }
+            }
+        }
+        break;
+    }
+
+    if meta.build_variants.is_empty() {
+        meta.build_variants = vec!["assembleDebug".into(), "assembleRelease".into()];
+    }
+
+    let manifest_candidates = [
+        dir.join("app/src/main/AndroidManifest.xml"),
+        dir.join("android/app/src/main/AndroidManifest.xml"),
+        dir.join("AndroidManifest.xml"),
+    ];
+    let perm_re = Regex::new(r#"android:name\s*=\s*["'](android\.permission\.[A-Z0-9_]+)["']"#).unwrap();
+    for m in manifest_candidates {
+        if let Ok(raw) = std::fs::read_to_string(&m) {
+            let mut perms = std::collections::BTreeSet::new();
+            for cap in perm_re.captures_iter(&raw) {
+                perms.insert(cap[1].to_string());
+            }
+            meta.permissions = perms.into_iter().collect();
+            break;
+        }
+    }
+
+    meta
+}
+
+fn abi_matches_device(apk_abis: &[String], device_abi: &str) -> bool {
+    if apk_abis.is_empty() || device_abi.is_empty() {
+        return true;
+    }
+    if apk_abis.iter().any(|a| a == device_abi) {
+        return true;
+    }
+    // 64-bit ARM/x86 devices usually run 32-bit fallback too
+    if device_abi == "arm64-v8a" && apk_abis.iter().any(|a| a == "armeabi-v7a") {
+        return true;
+    }
+    if device_abi == "x86_64" && apk_abis.iter().any(|a| a == "x86") {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn evaluate_compatibility(
+    inspection: &DeployTargetInspection,
+    device_sdk: Option<u32>,
+    device_abi: &str,
+    installed_vname: Option<String>,
+    installed_vcode: Option<String>,
+) -> DeployCompatibilityCheck {
+    let mut issues = Vec::new();
+    let mut warnings = inspection.warnings.clone();
+    let mut notes = Vec::new();
+
+    let min_sdk = inspection
+        .apk_meta
+        .as_ref()
+        .and_then(|m| m.min_sdk)
+        .or_else(|| inspection.project_meta.as_ref().and_then(|m| m.min_sdk));
+    let target_vcode = inspection
+        .apk_meta
+        .as_ref()
+        .and_then(|m| m.version_code.as_deref())
+        .or_else(|| inspection.project_meta.as_ref().and_then(|m| m.version_code.as_deref()));
+    let target_vname = inspection
+        .apk_meta
+        .as_ref()
+        .and_then(|m| m.version_name.as_deref())
+        .or_else(|| inspection.project_meta.as_ref().and_then(|m| m.version_name.as_deref()));
+
+    if let (Some(ms), Some(ds)) = (min_sdk, device_sdk) {
+        if ms > ds {
+            issues.push(format!(
+                "minSdk {ms} dell'app è superiore all'API {ds} del dispositivo collegato."
+            ));
+        }
+    }
+
+    if let Some(meta) = &inspection.apk_meta {
+        if !meta.native_abis.is_empty() && !abi_matches_device(&meta.native_abis, device_abi) {
+            issues.push(format!(
+                "Nessuna ABI compatibile: APK ha [{}], dispositivo è {device_abi}.",
+                meta.native_abis.join(", ")
+            ));
+        } else if device_abi == "arm64-v8a"
+            && !meta.native_abis.is_empty()
+            && !meta.native_abis.iter().any(|a| a == "arm64-v8a")
+        {
+            warnings.push("L'APK contiene solo librerie 32-bit (eseguirà in compatibilità).".into());
+        }
+    }
+
+    let is_already_installed = installed_vcode.is_some() || installed_vname.is_some();
+    let mut is_downgrade = false;
+    if is_already_installed {
+        let inst_num = installed_vcode.as_deref().and_then(|s| s.parse::<u64>().ok());
+        let new_num = target_vcode.and_then(|s| s.parse::<u64>().ok());
+        if let (Some(i_n), Some(n_n)) = (inst_num, new_num) {
+            if n_n < i_n {
+                is_downgrade = true;
+                warnings.push(format!(
+                    "Downgrade rilevato: installato versionCode {i_n} → target {n_n}. Attiva il flag -d (Downgrade)."
+                ));
+            } else if n_n == i_n {
+                notes.push(format!(
+                    "Stessa versione già installata ({} / code {i_n}). Verrà reinstallata con -r.",
+                    installed_vname.as_deref().unwrap_or("?")
+                ));
+            } else {
+                notes.push(format!(
+                    "Aggiornamento da v{} ({i_n}) → v{} ({n_n}).",
+                    installed_vname.as_deref().unwrap_or("?"),
+                    target_vname.unwrap_or("?")
+                ));
+            }
+        } else {
+            notes.push(format!(
+                "App già installata (v{}). Usa -r per sovrascrivere mantenendo i dati.",
+                installed_vname.as_deref().unwrap_or("?")
+            ));
+        }
+    }
+
+    DeployCompatibilityCheck {
+        compatible: issues.is_empty(),
+        device_sdk,
+        device_abi: device_abi.to_string(),
+        installed_version_name: installed_vname,
+        installed_version_code: installed_vcode,
+        is_already_installed,
+        is_downgrade,
+        issues,
+        warnings,
+        notes,
+    }
+}
+
+pub fn check_deploy_compatibility(
+    custom_adb: &str,
+    serial: &str,
+    target_path: &str,
+) -> Result<DeployCompatibilityCheck, String> {
+    let adb = require_adb(custom_adb)?;
+    let inspection = inspect_deploy_target(target_path);
+    if !inspection.exists {
+        return Err("Target non trovato.".into());
+    }
+    let sdk_str = adb_shell_quick(&adb, serial, "getprop ro.build.version.sdk");
+    let device_sdk = sdk_str.trim().parse::<u32>().ok();
+    let device_abi = adb_shell_quick(&adb, serial, "getprop ro.product.cpu.abi");
+
+    let mut installed_vname = None;
+    let mut installed_vcode = None;
+    let pkg = inspection
+        .detected_package
+        .as_deref()
+        .or_else(|| inspection.apk_meta.as_ref().and_then(|m| m.package_name.as_deref()));
+
+    if let Some(pkg_name) = pkg.filter(|s| !s.trim().is_empty()) {
+        let dump = adb_shell_quick(&adb, serial, &format!("dumpsys package {pkg_name}"));
+        if let Some(cap) = Regex::new(r#"versionCode=(\d+)"#).ok().and_then(|r| r.captures(&dump)) {
+            installed_vcode = Some(cap[1].to_string());
+        }
+        if let Some(cap) = Regex::new(r#"versionName=([^\s]+)"#).ok().and_then(|r| r.captures(&dump)) {
+            installed_vname = Some(cap[1].to_string());
+        }
+    }
+
+    Ok(evaluate_compatibility(
+        &inspection,
+        device_sdk,
+        &device_abi,
+        installed_vname,
+        installed_vcode,
+    ))
+}
+
+pub(crate) fn diagnose_adb_install_error(raw: &str) -> String {
+    if raw.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+        "Firma APK diversa dall'app già installata: attiva 'Disinstalla prima' e riprova.".into()
+    } else if raw.contains("INSTALL_FAILED_VERSION_DOWNGRADE") {
+        "Versione inferiore a quella già installata: attiva il flag -d (Downgrade).".into()
+    } else if raw.contains("INSTALL_FAILED_TEST_ONLY") {
+        "APK marcato testOnly: attiva il flag -t (Consenti testOnly).".into()
+    } else if raw.contains("INSTALL_FAILED_NO_MATCHING_ABIS") {
+        "Librerie native (ABI) incompatibili con la CPU del dispositivo.".into()
+    } else if raw.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") {
+        "Spazio insufficiente nella memoria del dispositivo Android.".into()
+    } else if raw.contains("INSTALL_PARSE_FAILED_NO_CERTIFICATES") {
+        "APK non firmato o certificato mancante: genera una build firmata/debug.".into()
+    } else if raw.contains("INSTALL_FAILED_OLDER_SDK") {
+        "minSdk richiesto dall'APK è superiore alla versione Android del dispositivo.".into()
+    } else {
+        String::new()
+    }
+}
+
 pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
     let p = Path::new(raw_path.trim());
     let name = p
@@ -471,6 +1068,11 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             detected_package: None,
             recommended_action: "Percorso non trovato".into(),
             summary: "Il file o la cartella specificata non esiste.".into(),
+            apk_meta: None,
+            apk_items: vec![],
+            project_meta: None,
+            archive_entries_preview: vec![],
+            warnings: vec![],
         };
     }
 
@@ -485,7 +1087,18 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             .unwrap_or_default();
 
         if ext == "apk" {
-            let detected_package = detect_package_from_apk(p);
+            let apk_meta = inspect_apk_full(p);
+            let mut warnings = Vec::new();
+            if apk_meta.signing_schemes.is_empty() {
+                warnings.push("Nessuna firma APK rilevata (v1/v2/v3) — adb install potrebbe rifiutarlo.".into());
+            }
+            let apk_items = vec![ApkArtifactItem {
+                path: raw_path.into(),
+                name: name.clone(),
+                size_bytes,
+                abis: apk_meta.native_abis.clone(),
+                is_base: true,
+            }];
             return DeployTargetInspection {
                 path: raw_path.into(),
                 exists: true,
@@ -493,14 +1106,30 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                 name,
                 size_bytes,
                 apks_found: vec![raw_path.into()],
-                detected_package,
+                detected_package: apk_meta.package_name.clone(),
                 recommended_action: "Installazione diretta via adb install".into(),
-                summary: "Pacchetto Android pronto per il deploy USB.".into(),
+                summary: format!(
+                    "Pacchetto Android pronto ({} file interni, {} DEX{}).",
+                    apk_meta.entry_count,
+                    apk_meta.dex_count,
+                    if apk_meta.native_abis.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", ABI: {}", apk_meta.native_abis.join("/"))
+                    }
+                ),
+                apk_meta: Some(apk_meta),
+                apk_items,
+                project_meta: None,
+                archive_entries_preview: vec![],
+                warnings,
             };
         }
 
         if matches!(ext.as_str(), "zip" | "apks" | "xapk") {
             let mut apks = Vec::new();
+            let mut apk_items = Vec::new();
+            let mut preview = Vec::new();
             let mut has_gradle = false;
             let mut has_flutter = false;
             let mut has_index_html = false;
@@ -511,7 +1140,22 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                         if let Ok(entry) = archive.by_index(i) {
                             let ename = entry.name().to_string();
                             let lower = ename.to_lowercase();
-                            if lower.ends_with(".apk") && !ename.contains("__MACOSX") {
+                            if ename.contains("__MACOSX") {
+                                continue;
+                            }
+                            if preview.len() < 18 && !entry.is_dir() {
+                                preview.push(ename.clone());
+                            }
+                            if lower.ends_with(".apk") {
+                                let short = ename.rsplit('/').next().unwrap_or(&ename).to_string();
+                                let is_base = short.eq_ignore_ascii_case("base.apk") || apks.is_empty();
+                                apk_items.push(ApkArtifactItem {
+                                    path: ename.clone(),
+                                    name: short,
+                                    size_bytes: entry.size(),
+                                    abis: vec![],
+                                    is_base,
+                                });
                                 apks.push(ename);
                             } else if lower.ends_with("build.gradle") || lower.ends_with("build.gradle.kts") {
                                 has_gradle = true;
@@ -527,13 +1171,26 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
 
             if !apks.is_empty() {
                 let is_split = ext == "apks" || ext == "xapk" || looks_like_split_apks(&apks);
+                let base_entry = apk_items
+                    .iter()
+                    .find(|it| it.is_base)
+                    .map(|it| it.path.clone())
+                    .unwrap_or_else(|| apks[0].clone());
+                let apk_meta = inspect_single_apk_from_zip(p, &base_entry);
+                let detected_package = apk_meta.as_ref().and_then(|m| m.package_name.clone());
+                let mut warnings = Vec::new();
+                if let Some(m) = &apk_meta {
+                    if m.signing_schemes.is_empty() {
+                        warnings.push("L'APK principale nell'archivio sembra non firmato.".into());
+                    }
+                }
                 return DeployTargetInspection {
                     path: raw_path.into(),
                     exists: true,
                     target_type: if is_split { "split_apks".into() } else { "zip_with_apks".into() },
                     name,
                     size_bytes,
-                    detected_package: None,
+                    detected_package,
                     summary: if is_split {
                         format!("Bundle Split-APK con {} pacchetti (install-multiple).", apks.len())
                     } else if apks.len() == 1 {
@@ -547,6 +1204,11 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     } else {
                         "Estrazione sicura e installazione APK via USB".into()
                     },
+                    apk_meta,
+                    apk_items,
+                    project_meta: None,
+                    archive_entries_preview: preview,
+                    warnings,
                 };
             }
             if has_flutter {
@@ -558,8 +1220,13 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     size_bytes,
                     apks_found: vec![],
                     detected_package: None,
-                    recommended_action: "Estrai, compila flutter build apk --debug e installa".into(),
+                    recommended_action: "Estrai, compila flutter build apk e installa".into(),
                     summary: "Archivio contenente progetto Flutter.".into(),
+                    apk_meta: None,
+                    apk_items: vec![],
+                    project_meta: None,
+                    archive_entries_preview: preview,
+                    warnings: vec![],
                 };
             }
             if has_gradle {
@@ -571,8 +1238,13 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     size_bytes,
                     apks_found: vec![],
                     detected_package: None,
-                    recommended_action: "Estrai, compila gradlew assembleDebug e installa".into(),
+                    recommended_action: "Estrai, compila gradlew e installa".into(),
                     summary: "Archivio contenente progetto Android Gradle.".into(),
+                    apk_meta: None,
+                    apk_items: vec![],
+                    project_meta: None,
+                    archive_entries_preview: preview,
+                    warnings: vec![],
                 };
             }
             if has_index_html {
@@ -586,6 +1258,11 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     detected_package: None,
                     recommended_action: "Avvia server HTTP locale + adb reverse + apri sul browser Android".into(),
                     summary: "Archivio web statico rilevato (index.html) — pronto per test live USB.".into(),
+                    apk_meta: None,
+                    apk_items: vec![],
+                    project_meta: None,
+                    archive_entries_preview: preview,
+                    warnings: vec![],
                 };
             }
             return DeployTargetInspection {
@@ -598,27 +1275,46 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                 detected_package: None,
                 recommended_action: "Estrai e ispeziona manualmente".into(),
                 summary: "Nessun APK, Gradle, Flutter o index.html rilevato nello ZIP.".into(),
+                apk_meta: None,
+                apk_items: vec![],
+                project_meta: None,
+                archive_entries_preview: preview,
+                warnings: vec![],
             };
         }
     }
 
     // Directory inspection
     let mut apks_found = Vec::new();
+    let mut apk_items = Vec::new();
     for entry in WalkDir::new(p).max_depth(6).into_iter().filter_map(|e| e.ok()) {
         let ep = entry.path();
         if ep.is_file() {
             if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
                 if ext.eq_ignore_ascii_case("apk") {
-                    apks_found.push(ep.to_string_lossy().to_string());
+                    let s_path = ep.to_string_lossy().to_string();
+                    let sz = ep.metadata().map(|m| m.len()).unwrap_or(0);
+                    let fname = ep.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk").to_string();
+                    let zip_info = inspect_apk_zip_structure(ep);
+                    let is_base = fname.eq_ignore_ascii_case("base.apk") || apks_found.is_empty();
+                    apk_items.push(ApkArtifactItem {
+                        path: s_path.clone(),
+                        name: fname,
+                        size_bytes: sz,
+                        abis: zip_info.native_abis,
+                        is_base,
+                    });
+                    apks_found.push(s_path);
                 }
             }
         }
     }
 
+    let first_apk_meta = apks_found.first().map(|a| inspect_apk_full(Path::new(a)));
     let detected_package = detect_package_from_project_dir(p)
-        .or_else(|| apks_found.first().and_then(|a| detect_package_from_apk(Path::new(a))));
+        .or_else(|| first_apk_meta.as_ref().and_then(|m| m.package_name.clone()));
 
-    if !apks_found.is_empty() && !p.join("pubspec.yaml").exists() && !p.join("gradlew").exists() {
+    if !apks_found.is_empty() && !p.join("pubspec.yaml").exists() && !p.join("gradlew").exists() && !p.join("gradlew.bat").exists() {
         let is_split = looks_like_split_apks(&apks_found);
         return DeployTargetInspection {
             path: raw_path.into(),
@@ -638,10 +1334,20 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             } else {
                 "Installa APK selezionato via adb install".into()
             },
+            apk_meta: first_apk_meta,
+            apk_items,
+            project_meta: None,
+            archive_entries_preview: vec![],
+            warnings: vec![],
         };
     }
 
     if p.join("pubspec.yaml").exists() {
+        let project_meta = inspect_gradle_or_flutter_meta(p, true);
+        let mut warnings = Vec::new();
+        if !project_meta.tool_available {
+            warnings.push(project_meta.tool_hint.clone());
+        }
         return DeployTargetInspection {
             path: raw_path.into(),
             exists: true,
@@ -650,12 +1356,17 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             size_bytes: 0,
             detected_package,
             summary: if apks_found.is_empty() {
-                "Progetto Flutter rilevato (build debug necessaria).".into()
+                "Progetto Flutter rilevato (build necessaria prima dell'installazione).".into()
             } else {
-                format!("Progetto Flutter rilevato ({} APK esistenti).", apks_found.len())
+                format!("Progetto Flutter rilevato ({} APK già compilati).", apks_found.len())
             },
             apks_found,
-            recommended_action: "Build APK Flutter (se assente) e installazione USB".into(),
+            recommended_action: "Build APK Flutter e installazione USB".into(),
+            apk_meta: first_apk_meta,
+            apk_items,
+            project_meta: Some(project_meta),
+            archive_entries_preview: vec![],
+            warnings,
         };
     }
 
@@ -664,6 +1375,11 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
         || p.join("app/build.gradle").exists()
         || p.join("app/build.gradle.kts").exists()
     {
+        let project_meta = inspect_gradle_or_flutter_meta(p, false);
+        let mut warnings = Vec::new();
+        if !project_meta.tool_available {
+            warnings.push(project_meta.tool_hint.clone());
+        }
         return DeployTargetInspection {
             path: raw_path.into(),
             exists: true,
@@ -677,7 +1393,12 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                 format!("Progetto Android Gradle ({} APK già compilati).", apks_found.len())
             },
             apks_found,
-            recommended_action: "Build assembleDebug e installazione USB".into(),
+            recommended_action: "Build Gradle e installazione USB".into(),
+            apk_meta: first_apk_meta,
+            apk_items,
+            project_meta: Some(project_meta),
+            archive_entries_preview: vec![],
+            warnings,
         };
     }
 
@@ -692,10 +1413,30 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             summary: "App web statica rilevata — DevBoard avvierà un server locale + adb reverse + apertura sul telefono.".into(),
             apks_found,
             recommended_action: "Avvia preview live USB e apri browser Android".into(),
+            apk_meta: None,
+            apk_items: vec![],
+            project_meta: Some(ProjectDeployMeta {
+                build_system: "Static HTML/JS".into(),
+                framework: "Web App".into(),
+                tool_available: true,
+                tool_hint: "Server HTTP effimero integrato in DevBoard".into(),
+                ..Default::default()
+            }),
+            archive_entries_preview: vec![],
+            warnings: vec![],
         };
     }
 
     if p.join("package.json").exists() {
+        let project_meta = ProjectDeployMeta {
+            build_system: "npm / Node".into(),
+            framework: "Web Project".into(),
+            default_task: "npm run build".into(),
+            build_variants: vec!["build".into()],
+            tool_available: find_executable("npm").is_some() || find_executable("npm.cmd").is_some(),
+            tool_hint: "Compila in dist/ e avvia preview USB via adb reverse".into(),
+            ..Default::default()
+        };
         return DeployTargetInspection {
             path: raw_path.into(),
             exists: true,
@@ -703,9 +1444,14 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             name,
             size_bytes: 0,
             detected_package: None,
-            summary: "Progetto web Node/JS rilevato (usa USB Port Bridge per testarlo sul telefono).".into(),
+            summary: "Progetto web Node/JS rilevato: DevBoard può compilarlo e servirlo live su Android via USB.".into(),
             apks_found,
-            recommended_action: "Inoltra la porta dev via adb reverse e apri sul telefono".into(),
+            recommended_action: "Compila web app e apri in preview USB".into(),
+            apk_meta: None,
+            apk_items: vec![],
+            project_meta: Some(project_meta),
+            archive_entries_preview: vec![],
+            warnings: vec![],
         };
     }
 
@@ -719,6 +1465,11 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
         apks_found,
         recommended_action: "Nessun artefatto Android automatico rilevato".into(),
         summary: "Seleziona un file .apk, un archivio .zip/.apks o una cartella progetto Android/Flutter/Web.".into(),
+        apk_meta: None,
+        apk_items: vec![],
+        project_meta: None,
+        archive_entries_preview: vec![],
+        warnings: vec![],
     }
 }
 
@@ -1087,6 +1838,99 @@ pub fn deploy_target(
     Ok(task_id)
 }
 
+fn emit_step(runner: &RunnerManager, task_id: &str, stage: &str, state: &str) {
+    runner.append_line(task_id, "system", format!("[STEP:{stage}:{state}]"));
+}
+
+fn split_custom_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.trim().chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+fn detect_web_pkg_manager(dir: &Path) -> &'static str {
+    if dir.join("pnpm-lock.yaml").exists() {
+        if cfg!(target_os = "windows") { "pnpm.cmd" } else { "pnpm" }
+    } else if dir.join("yarn.lock").exists() {
+        if cfg!(target_os = "windows") { "yarn.cmd" } else { "yarn" }
+    } else if dir.join("bun.lockb").exists() || dir.join("bun.lock").exists() {
+        "bun"
+    } else if cfg!(target_os = "windows") {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+fn resolve_candidate_apk(
+    raw: &str,
+    extract_root: Option<&Path>,
+    work_dir: &Path,
+) -> Option<PathBuf> {
+    let sel_path = Path::new(raw.trim());
+    if sel_path.as_os_str().is_empty() {
+        return None;
+    }
+    let candidates = [
+        if sel_path.is_absolute() {
+            Some(sel_path.to_path_buf())
+        } else {
+            None
+        },
+        extract_root.map(|er| er.join(sel_path)),
+        Some(work_dir.join(sel_path)),
+    ];
+    candidates.into_iter().flatten().find(|c| c.is_file())
+}
+
+fn pick_best_built_apk(work_dir: &Path, build_mode: &str) -> Option<PathBuf> {
+    let mode_lower = build_mode.to_lowercase();
+    let mut apks: Vec<PathBuf> = WalkDir::new(work_dir)
+        .max_depth(8)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().to_path_buf())
+        .filter(|ep| {
+            ep.is_file()
+                && ep
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+        })
+        .collect();
+    if apks.is_empty() {
+        return None;
+    }
+    apks.sort_by_key(|p| {
+        let s = p.to_string_lossy().to_lowercase();
+        let mode_match = if mode_lower == "release" {
+            s.contains("release")
+        } else {
+            s.contains("debug")
+        };
+        let unsigned = s.contains("unsigned");
+        (!mode_match, unsigned, s)
+    });
+    apks.into_iter().next()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_deploy_flow(
     adb: &Path,
@@ -1100,16 +1944,31 @@ async fn execute_deploy_flow(
     kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
     let p = Path::new(target_path);
+    emit_step(runner, task_id, "prepare", "running");
 
     // 1. Direct APK
     if inspection.target_type == "apk" {
-        return install_apk_with_adb(adb, serial, p, options, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "prepare", "done");
+        emit_step(runner, task_id, "build", "skipped");
+        return install_apk_with_adb(
+            adb,
+            serial,
+            p,
+            inspection.detected_package.as_deref(),
+            options,
+            runner,
+            task_id,
+            kill_rx,
+        )
+        .await;
     }
 
     // 2. Determine working directory (extract if zip/apks/xapk)
     let lower_path = target_path.to_lowercase();
     let is_archive = p.is_file()
-        && (lower_path.ends_with(".zip") || lower_path.ends_with(".apks") || lower_path.ends_with(".xapk"));
+        && (lower_path.ends_with(".zip")
+            || lower_path.ends_with(".apks")
+            || lower_path.ends_with(".xapk"));
     let (extract_root, work_dir) = if is_archive {
         let extract_dir = data_dir
             .join("deploy-staging")
@@ -1119,7 +1978,10 @@ async fn execute_deploy_flow(
             "system",
             format!("Estrazione archivio in {}...", extract_dir.display()),
         );
-        extract_zip_safe(p, &extract_dir)?;
+        if let Err(e) = extract_zip_safe(p, &extract_dir) {
+            emit_step(runner, task_id, "prepare", "error");
+            return Err(e);
+        }
         let children: Vec<_> = std::fs::read_dir(&extract_dir)
             .map(|r| r.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
@@ -1132,15 +1994,68 @@ async fn execute_deploy_flow(
     } else {
         (None, p.to_path_buf())
     };
+    emit_step(runner, task_id, "prepare", "done");
 
     // 2b. Static Web Live USB Preview
     if inspection.target_type == "web_static" {
-        return serve_static_web_on_device(adb, serial, &work_dir, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "build", "skipped");
+        emit_step(runner, task_id, "preclean", "skipped");
+        emit_step(runner, task_id, "install", "running");
+        let res = serve_static_web_on_device(adb, serial, &work_dir, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "launch", if res.is_ok() { "done" } else { "error" });
+        return res;
+    }
+
+    // 2c. Web Project (build + live USB preview)
+    if inspection.target_type == "web_project" {
+        if options.build_if_needed && work_dir.join("package.json").exists() {
+            emit_step(runner, task_id, "build", "running");
+            let pm = detect_web_pkg_manager(&work_dir);
+            let args = if let Some(custom) = options
+                .custom_build_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut parts = split_custom_args(custom);
+                if matches!(parts.first().map(|s| s.as_str()), Some("npm" | "pnpm" | "yarn" | "bun" | "npm.cmd" | "pnpm.cmd" | "yarn.cmd")) {
+                    parts.remove(0);
+                }
+                parts
+            } else {
+                vec!["run".into(), "build".into()]
+            };
+            runner.append_line(task_id, "system", format!("$ {pm} {}", args.join(" ")));
+            let (ok, _) =
+                run_streaming_step(pm, &args, Some(&work_dir), runner, task_id, kill_rx).await?;
+            if !ok {
+                emit_step(runner, task_id, "build", "error");
+                return Err("Build progetto web fallita.".into());
+            }
+            emit_step(runner, task_id, "build", "done");
+        } else {
+            emit_step(runner, task_id, "build", "skipped");
+        }
+        let preview_root = ["dist", "build", "out", "public"]
+            .into_iter()
+            .map(|d| work_dir.join(d))
+            .find(|d| d.join("index.html").is_file())
+            .unwrap_or_else(|| work_dir.clone());
+        emit_step(runner, task_id, "preclean", "skipped");
+        emit_step(runner, task_id, "install", "running");
+        let res =
+            serve_static_web_on_device(adb, serial, &preview_root, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "launch", if res.is_ok() { "done" } else { "error" });
+        return res;
     }
 
     // 3. Collect extracted / existing APKs
     let mut found_apks = Vec::new();
-    for entry in WalkDir::new(&work_dir).max_depth(6).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(&work_dir)
+        .max_depth(6)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let ep = entry.path();
         if ep.is_file() {
             if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
@@ -1151,41 +2066,156 @@ async fn execute_deploy_flow(
         }
     }
 
-    // 3a. Split APK bundle (install-multiple)
-    if inspection.target_type == "split_apks" && found_apks.len() >= 2 {
-        return install_multiple_apks_with_adb(adb, serial, &found_apks, options, runner, task_id, kill_rx).await;
-    }
-
-    // 3b. Explicitly selected APK (checking both extract_root and work_dir to avoid single-folder double path bug)
-    if let Some(sel) = &options.selected_apk {
-        let sel_path = Path::new(sel);
-        let candidates = [
-            if sel_path.is_absolute() { Some(sel_path.to_path_buf()) } else { None },
-            extract_root.as_ref().map(|er| er.join(sel_path)),
-            Some(work_dir.join(sel_path)),
-        ];
-        if let Some(resolved) = candidates.into_iter().flatten().find(|c| c.is_file()) {
-            return install_apk_with_adb(adb, serial, &resolved, options, runner, task_id, kill_rx).await;
+    // 3a. Multi-select APKs from UI checkboxes
+    if !options.selected_apks.is_empty() {
+        let resolved: Vec<PathBuf> = options
+            .selected_apks
+            .iter()
+            .filter_map(|raw| resolve_candidate_apk(raw, extract_root.as_deref(), &work_dir))
+            .collect();
+        if resolved.len() >= 2 {
+            emit_step(runner, task_id, "build", "skipped");
+            return install_multiple_apks_with_adb(
+                adb,
+                serial,
+                &resolved,
+                inspection.detected_package.as_deref(),
+                options,
+                runner,
+                task_id,
+                kill_rx,
+            )
+            .await;
+        } else if let Some(single) = resolved.into_iter().next() {
+            emit_step(runner, task_id, "build", "skipped");
+            return install_apk_with_adb(
+                adb,
+                serial,
+                &single,
+                inspection.detected_package.as_deref(),
+                options,
+                runner,
+                task_id,
+                kill_rx,
+            )
+            .await;
         }
     }
 
-    if !found_apks.is_empty() && (!options.build_if_needed || inspection.target_type == "zip_with_apks") {
-        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id, kill_rx).await;
+    // 3b. Split APK bundle (install-multiple)
+    if inspection.target_type == "split_apks" && found_apks.len() >= 2 {
+        emit_step(runner, task_id, "build", "skipped");
+        return install_multiple_apks_with_adb(
+            adb,
+            serial,
+            &found_apks,
+            inspection.detected_package.as_deref(),
+            options,
+            runner,
+            task_id,
+            kill_rx,
+        )
+        .await;
+    }
+
+    // 3c. Single explicitly selected APK
+    if let Some(sel) = &options.selected_apk {
+        if let Some(resolved) = resolve_candidate_apk(sel, extract_root.as_deref(), &work_dir) {
+            emit_step(runner, task_id, "build", "skipped");
+            return install_apk_with_adb(
+                adb,
+                serial,
+                &resolved,
+                inspection.detected_package.as_deref(),
+                options,
+                runner,
+                task_id,
+                kill_rx,
+            )
+            .await;
+        }
+    }
+
+    if !found_apks.is_empty()
+        && (!options.build_if_needed || inspection.target_type == "zip_with_apks")
+    {
+        emit_step(runner, task_id, "build", "skipped");
+        return install_apk_with_adb(
+            adb,
+            serial,
+            &found_apks[0],
+            inspection.detected_package.as_deref(),
+            options,
+            runner,
+            task_id,
+            kill_rx,
+        )
+        .await;
     }
 
     // 4. Build Flutter or Gradle project if needed (streaming live!)
+    let mode_release = options.build_mode.eq_ignore_ascii_case("release");
     if inspection.target_type == "flutter" || work_dir.join("pubspec.yaml").exists() {
-        let flutter_bin = if cfg!(target_os = "windows") { "flutter.bat" } else { "flutter" };
-        runner.append_line(task_id, "system", "$ flutter build apk --debug".to_string());
-        let args = vec!["build".into(), "apk".into(), "--debug".into()];
-        let (ok, _) = run_streaming_step(flutter_bin, &args, Some(&work_dir), runner, task_id, kill_rx).await?;
+        let flutter_bin = if cfg!(target_os = "windows") {
+            "flutter.bat"
+        } else {
+            "flutter"
+        };
+        let args = if let Some(custom) = options
+            .custom_build_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut parts = split_custom_args(custom);
+            if matches!(
+                parts.first().map(|s| s.to_lowercase()).as_deref(),
+                Some("flutter" | "flutter.bat")
+            ) {
+                parts.remove(0);
+            }
+            parts
+        } else {
+            vec![
+                "build".into(),
+                "apk".into(),
+                if mode_release { "--release" } else { "--debug" }.into(),
+            ]
+        };
+        emit_step(runner, task_id, "build", "running");
+        runner.append_line(task_id, "system", format!("$ flutter {}", args.join(" ")));
+        let (ok, _) =
+            run_streaming_step(flutter_bin, &args, Some(&work_dir), runner, task_id, kill_rx)
+                .await?;
         if !ok {
+            emit_step(runner, task_id, "build", "error");
             return Err("Build Flutter fallita.".into());
         }
-        let apk = work_dir.join("build/app/outputs/flutter-apk/app-debug.apk");
-        if apk.is_file() {
-            return install_apk_with_adb(adb, serial, &apk, options, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "build", "done");
+        let preferred = if mode_release {
+            work_dir.join("build/app/outputs/flutter-apk/app-release.apk")
+        } else {
+            work_dir.join("build/app/outputs/flutter-apk/app-debug.apk")
+        };
+        let apk = if preferred.is_file() {
+            Some(preferred)
+        } else {
+            pick_best_built_apk(&work_dir, &options.build_mode)
+        };
+        if let Some(apk_path) = apk {
+            return install_apk_with_adb(
+                adb,
+                serial,
+                &apk_path,
+                inspection.detected_package.as_deref(),
+                options,
+                runner,
+                task_id,
+                kill_rx,
+            )
+            .await;
         }
+        return Err("Build Flutter completata ma nessun APK trovato in output.".into());
     }
 
     if inspection.target_type == "gradle_android"
@@ -1198,8 +2228,29 @@ async fn execute_deploy_flow(
             work_dir.join("gradlew")
         };
         if gradlew.exists() {
-            runner.append_line(task_id, "system", "$ gradlew assembleDebug".to_string());
-            let args = vec!["assembleDebug".into()];
+            let args = if let Some(custom) = options
+                .custom_build_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut parts = split_custom_args(custom);
+                if matches!(
+                    parts.first().map(|s| s.to_lowercase()).as_deref(),
+                    Some("gradlew" | "./gradlew" | "gradlew.bat" | ".\\gradlew.bat")
+                ) {
+                    parts.remove(0);
+                }
+                parts
+            } else {
+                vec![if mode_release {
+                    "assembleRelease".into()
+                } else {
+                    "assembleDebug".into()
+                }]
+            };
+            emit_step(runner, task_id, "build", "running");
+            runner.append_line(task_id, "system", format!("$ gradlew {}", args.join(" ")));
             let (ok, _) = run_streaming_step(
                 &gradlew.to_string_lossy(),
                 &args,
@@ -1210,27 +2261,154 @@ async fn execute_deploy_flow(
             )
             .await?;
             if !ok {
+                emit_step(runner, task_id, "build", "error");
                 return Err("Build Gradle fallita.".into());
             }
-            for entry in WalkDir::new(&work_dir).max_depth(8).into_iter().filter_map(|e| e.ok()) {
-                let ep = entry.path();
-                if ep.is_file() && ep.to_string_lossy().ends_with(".apk") {
-                    return install_apk_with_adb(adb, serial, ep, options, runner, task_id, kill_rx).await;
-                }
+            emit_step(runner, task_id, "build", "done");
+            if let Some(apk_path) = pick_best_built_apk(&work_dir, &options.build_mode) {
+                return install_apk_with_adb(
+                    adb,
+                    serial,
+                    &apk_path,
+                    inspection.detected_package.as_deref(),
+                    options,
+                    runner,
+                    task_id,
+                    kill_rx,
+                )
+                .await;
             }
             return Err("Build completata ma nessun APK trovato in output.".into());
         }
     }
 
     if !found_apks.is_empty() {
-        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id, kill_rx).await;
+        emit_step(runner, task_id, "build", "skipped");
+        return install_apk_with_adb(
+            adb,
+            serial,
+            &found_apks[0],
+            inspection.detected_package.as_deref(),
+            options,
+            runner,
+            task_id,
+            kill_rx,
+        )
+        .await;
     }
 
     Err("Nessun file APK o progetto Android compilabile trovato nel target.".into())
 }
 
-async fn maybe_launch_package(adb: &Path, serial: &str, pkg: Option<&str>, runner: &RunnerManager, task_id: &str) {
-    if let Some(p) = pkg.filter(|s| !s.trim().is_empty()) {
+async fn run_preclean_if_needed(
+    adb: &Path,
+    serial: &str,
+    pkg: Option<&str>,
+    options: &DeployOptions,
+    runner: &RunnerManager,
+    task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
+) -> Result<(), String> {
+    if !options.uninstall_first && !options.clear_data_before {
+        emit_step(runner, task_id, "preclean", "skipped");
+        return Ok(());
+    }
+    let Some(p) = pkg.map(str::trim).filter(|s| !s.is_empty()) else {
+        runner.append_line(
+            task_id,
+            "system",
+            "Pre-pulizia saltata: package ID non rilevato.".into(),
+        );
+        emit_step(runner, task_id, "preclean", "skipped");
+        return Ok(());
+    };
+
+    emit_step(runner, task_id, "preclean", "running");
+    if options.uninstall_first {
+        let args = vec!["-s".into(), serial.into(), "uninstall".into(), p.into()];
+        runner.append_line(task_id, "system", format!("$ adb {}", args.join(" ")));
+        let (ok, _) =
+            run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx)
+                .await?;
+        if !ok {
+            runner.append_line(
+                task_id,
+                "system",
+                format!("Nota: {p} non era installato o rimozione saltata."),
+            );
+        }
+    } else if options.clear_data_before {
+        let args = vec![
+            "-s".into(),
+            serial.into(),
+            "shell".into(),
+            "pm".into(),
+            "clear".into(),
+            p.into(),
+        ];
+        runner.append_line(task_id, "system", format!("$ adb {}", args.join(" ")));
+        let (ok, _) =
+            run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx)
+                .await?;
+        if !ok {
+            runner.append_line(
+                task_id,
+                "system",
+                format!("Nota: pm clear su {p} saltato (app non presente?)."),
+            );
+        }
+    }
+    emit_step(runner, task_id, "preclean", "done");
+    Ok(())
+}
+
+async fn maybe_launch_package(
+    adb: &Path,
+    serial: &str,
+    pkg: Option<&str>,
+    options: &DeployOptions,
+    runner: &RunnerManager,
+    task_id: &str,
+) {
+    if !options.auto_launch {
+        emit_step(runner, task_id, "launch", "skipped");
+        return;
+    }
+    let Some(p) = pkg.map(str::trim).filter(|s| !s.is_empty()) else {
+        emit_step(runner, task_id, "launch", "skipped");
+        return;
+    };
+
+    emit_step(runner, task_id, "launch", "running");
+    let custom_activity = options
+        .launch_activity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut launched = false;
+    if let Some(act) = custom_activity {
+        let component = if act.contains('/') {
+            act.to_string()
+        } else {
+            format!("{p}/{act}")
+        };
+        runner.append_line(task_id, "system", format!("Avvio activity {component}..."));
+        if let Ok(o) = tokio_command_no_window(&adb.to_string_lossy())
+            .args(["-s", serial, "shell", "am", "start", "-n", &component])
+            .output()
+            .await
+        {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            launched = o.status.success() && !combined.contains("Error:");
+        }
+    }
+
+    if !launched {
         runner.append_line(task_id, "system", format!("Avvio app {p}..."));
         let _ = tokio_command_no_window(&adb.to_string_lossy())
             .args([
@@ -1247,17 +2425,29 @@ async fn maybe_launch_package(adb: &Path, serial: &str, pkg: Option<&str>, runne
             .output()
             .await;
     }
+    emit_step(runner, task_id, "launch", "done");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_apk_with_adb(
     adb: &Path,
     serial: &str,
     apk: &Path,
+    detected_pkg: Option<&str>,
     options: &DeployOptions,
     runner: &RunnerManager,
     task_id: &str,
     kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
+    let pkg = options
+        .package_to_launch
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| detected_pkg.map(String::from))
+        .or_else(|| detect_package_from_apk(apk));
+
+    run_preclean_if_needed(adb, serial, pkg.as_deref(), options, runner, task_id, kill_rx).await?;
+
     let mut args = vec!["-s".to_string(), serial.to_string(), "install".to_string()];
     if options.reinstall {
         args.push("-r".into());
@@ -1268,21 +2458,29 @@ async fn install_apk_with_adb(
     if options.grant_permissions {
         args.push("-g".into());
     }
+    if options.allow_test_only {
+        args.push("-t".into());
+    }
     args.push(apk.to_string_lossy().to_string());
 
+    emit_step(runner, task_id, "install", "running");
     runner.append_line(task_id, "system", format!("$ adb {}", args.join(" ")));
     let (ok, combined) =
         run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx).await?;
 
     if !ok || !combined.contains("Success") {
-        return Err(format!("Installazione APK fallita: {}", combined.trim()));
+        emit_step(runner, task_id, "install", "error");
+        let diag = diagnose_adb_install_error(&combined);
+        let msg = if diag.is_empty() {
+            format!("Installazione APK fallita: {}", combined.trim())
+        } else {
+            format!("Installazione APK fallita: {}\n[DIAG] {diag}", combined.trim())
+        };
+        return Err(msg);
     }
 
-    let pkg = options
-        .package_to_launch
-        .clone()
-        .or_else(|| detect_package_from_apk(apk));
-    maybe_launch_package(adb, serial, pkg.as_deref(), runner, task_id).await;
+    emit_step(runner, task_id, "install", "done");
+    maybe_launch_package(adb, serial, pkg.as_deref(), options, runner, task_id).await;
 
     Ok(format!(
         "Installato {} su {}",
@@ -1291,16 +2489,40 @@ async fn install_apk_with_adb(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_multiple_apks_with_adb(
     adb: &Path,
     serial: &str,
     apks: &[PathBuf],
+    detected_pkg: Option<&str>,
     options: &DeployOptions,
     runner: &RunnerManager,
     task_id: &str,
     kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
-    let mut args = vec!["-s".to_string(), serial.to_string(), "install-multiple".to_string()];
+    let pkg = options
+        .package_to_launch
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| detected_pkg.map(String::from))
+        .or_else(|| {
+            apks.iter()
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("base.apk"))
+                })
+                .or_else(|| apks.first())
+                .and_then(|a| detect_package_from_apk(a))
+        });
+
+    run_preclean_if_needed(adb, serial, pkg.as_deref(), options, runner, task_id, kill_rx).await?;
+
+    let mut args = vec![
+        "-s".to_string(),
+        serial.to_string(),
+        "install-multiple".to_string(),
+    ];
     if options.reinstall {
         args.push("-r".into());
     }
@@ -1310,18 +2532,37 @@ async fn install_multiple_apks_with_adb(
     if options.grant_permissions {
         args.push("-g".into());
     }
+    if options.allow_test_only {
+        args.push("-t".into());
+    }
     for apk in apks {
         args.push(apk.to_string_lossy().to_string());
     }
 
-    runner.append_line(task_id, "system", format!("$ adb install-multiple ({} APK)", apks.len()));
+    emit_step(runner, task_id, "install", "running");
+    runner.append_line(
+        task_id,
+        "system",
+        format!("$ adb install-multiple ({} APK)", apks.len()),
+    );
     let (ok, combined) =
         run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx).await?;
     if !ok || !combined.contains("Success") {
-        return Err(format!("Installazione Split-APK fallita: {}", combined.trim()));
+        emit_step(runner, task_id, "install", "error");
+        let diag = diagnose_adb_install_error(&combined);
+        let msg = if diag.is_empty() {
+            format!("Installazione Split-APK fallita: {}", combined.trim())
+        } else {
+            format!(
+                "Installazione Split-APK fallita: {}\n[DIAG] {diag}",
+                combined.trim()
+            )
+        };
+        return Err(msg);
     }
 
-    maybe_launch_package(adb, serial, options.package_to_launch.as_deref(), runner, task_id).await;
+    emit_step(runner, task_id, "install", "done");
+    maybe_launch_package(adb, serial, pkg.as_deref(), options, runner, task_id).await;
     Ok(format!("Installati {} split APK su {serial}", apks.len()))
 }
 
@@ -1785,5 +3026,114 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
         assert_eq!(gradle_res.detected_package.as_deref(), Some("dev.devboard.demo"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_aapt2_badging_metadata() {
+        let sample = r#"package: name='dev.devboard.sample' versionCode='42' versionName='2.1.0' compileSdkVersion='35'
+sdkVersion:'24'
+targetSdkVersion:'34'
+application-label:'DevBoard Demo'
+application-debuggable
+launchable-activity: name='dev.devboard.sample.MainActivity' label='' icon=''
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.CAMERA'
+uses-permission: name='android.permission.ACCESS_FINE_LOCATION'
+native-code: 'arm64-v8a' 'armeabi-v7a'
+"#;
+        let mut meta = ApkMetadata::default();
+        parse_aapt2_badging(sample, &mut meta);
+        assert_eq!(meta.package_name.as_deref(), Some("dev.devboard.sample"));
+        assert_eq!(meta.version_code.as_deref(), Some("42"));
+        assert_eq!(meta.version_name.as_deref(), Some("2.1.0"));
+        assert_eq!(meta.min_sdk, Some(24));
+        assert_eq!(meta.target_sdk, Some(34));
+        assert_eq!(meta.app_label.as_deref(), Some("DevBoard Demo"));
+        assert_eq!(meta.launchable_activity.as_deref(), Some("dev.devboard.sample.MainActivity"));
+        assert_eq!(meta.is_debuggable, Some(true));
+        assert_eq!(meta.permissions.len(), 3);
+        assert_eq!(meta.dangerous_permissions.len(), 2);
+        assert_eq!(meta.native_abis, vec!["arm64-v8a", "armeabi-v7a"]);
+    }
+
+    #[test]
+    fn inspects_synthetic_apk_zip_structure() {
+        use std::io::Write;
+        let apk_path = std::env::temp_dir().join(format!("devboard-apk-test-{}.apk", Uuid::new_v4()));
+        {
+            let file = std::fs::File::create(&apk_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("classes.dex", opts).unwrap();
+            zip.write_all(b"dex\n035").unwrap();
+            zip.start_file("classes2.dex", opts).unwrap();
+            zip.write_all(b"dex\n035").unwrap();
+            zip.start_file("resources.arsc", opts).unwrap();
+            zip.write_all(b"arsc").unwrap();
+            zip.start_file("lib/arm64-v8a/libapp.so", opts).unwrap();
+            zip.write_all(b"so").unwrap();
+            zip.start_file("lib/armeabi-v7a/libapp.so", opts).unwrap();
+            zip.write_all(b"so").unwrap();
+            zip.start_file("META-INF/CERT.RSA", opts).unwrap();
+            zip.write_all(b"cert").unwrap();
+            zip.finish().unwrap();
+        }
+        let meta = inspect_apk_zip_structure(&apk_path);
+        assert_eq!(meta.dex_count, 2);
+        assert!(meta.has_resources);
+        assert_eq!(meta.native_abis, vec!["arm64-v8a", "armeabi-v7a"]);
+        assert!(meta.signing_schemes.iter().any(|s| s.contains("v1")));
+        let _ = std::fs::remove_file(&apk_path);
+    }
+
+    #[test]
+    fn diagnoses_adb_install_errors() {
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]").contains("Disinstalla prima"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").contains("-d"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_TEST_ONLY]").contains("-t"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_NO_MATCHING_ABIS]").contains("ABI"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").contains("Spazio"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES]").contains("non firmato"));
+        assert!(diagnose_adb_install_error("Failure [INSTALL_FAILED_OLDER_SDK]").contains("minSdk"));
+        assert!(diagnose_adb_install_error("Unknown failure").is_empty());
+    }
+
+    #[test]
+    fn evaluates_device_compatibility() {
+        let inspection = DeployTargetInspection {
+            path: "/tmp/demo.apk".into(),
+            exists: true,
+            target_type: "apk".into(),
+            name: "demo.apk".into(),
+            size_bytes: 1024,
+            apks_found: vec![],
+            detected_package: Some("dev.devboard.demo".into()),
+            recommended_action: "".into(),
+            summary: "".into(),
+            apk_meta: Some(ApkMetadata {
+                package_name: Some("dev.devboard.demo".into()),
+                version_name: Some("1.0.0".into()),
+                version_code: Some("10".into()),
+                min_sdk: Some(29),
+                native_abis: vec!["x86_64".into()],
+                ..Default::default()
+            }),
+            apk_items: vec![],
+            project_meta: None,
+            archive_entries_preview: vec![],
+            warnings: vec![],
+        };
+        let chk = evaluate_compatibility(
+            &inspection,
+            Some(28),
+            "arm64-v8a",
+            Some("2.0.0".into()),
+            Some("20".into()),
+        );
+        assert!(!chk.compatible);
+        assert!(chk.is_already_installed);
+        assert!(chk.is_downgrade);
+        assert_eq!(chk.issues.len(), 2);
+        assert!(!chk.warnings.is_empty());
     }
 }

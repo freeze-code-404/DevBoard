@@ -9,8 +9,10 @@ import {
   ClipboardCheck,
   ClipboardX,
   RefreshCw,
+  ArrowUpRight,
 } from "lucide-react";
 import type { ClipboardEntry, ScratchpadTab } from "../lib/types";
+import { detectSmartClipboard, type ToolboxSubId } from "../lib/toolbox";
 import { backend, copyText, formatRelativeTime } from "../lib/backend";
 
 interface ScratchpadViewProps {
@@ -21,6 +23,8 @@ interface ScratchpadViewProps {
   onRefreshClipboard: () => void;
   onToggleClipboardPause: () => void;
   onClipboardUpdate: (items: ClipboardEntry[]) => void;
+  onSendToToolbox?: (subTool: ToolboxSubId, payload: string) => void;
+  onSendToHttp?: (curl: string) => void;
   onToast: (kind: "success" | "error" | "info", text: string) => void;
 }
 
@@ -46,6 +50,8 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
   onRefreshClipboard,
   onToggleClipboardPause,
   onClipboardUpdate,
+  onSendToToolbox,
+  onSendToHttp,
   onToast,
 }) => {
   const [localTabs, setLocalTabs] = useState<ScratchpadTab[]>(tabs);
@@ -108,6 +114,25 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     onSaveTabs(next);
     if (activeId === id) setActiveId(next[0].id);
+  };
+
+  const handleRouteClip = (entry: ClipboardEntry) => {
+    const smart = detectSmartClipboard(entry.content);
+    if (smart?.kind === "curl" && onSendToHttp) {
+      onSendToHttp(entry.content);
+      return;
+    }
+    if (onSendToToolbox) {
+      if (smart?.subTool) {
+        onSendToToolbox(smart.subTool, entry.content);
+      } else if (entry.kind === "jwt") {
+        onSendToToolbox("jwt", entry.content);
+      } else if (entry.kind === "json") {
+        onSendToToolbox("format", entry.content);
+      } else {
+        onSendToToolbox("encode", entry.content);
+      }
+    }
   };
 
   const filteredClip = useMemo(() => {
@@ -214,7 +239,7 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
           <div className="row" style={{ gap: 2 }}>
             <button
               type="button"
-              className={`btn btn-ghost btn-icon sm`}
+              className="btn btn-ghost btn-icon sm"
               title={clipboardPaused ? "Riprendi cattura" : "Pausa Incognito"}
               onClick={onToggleClipboardPause}
             >
@@ -259,6 +284,16 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
                   <span className="badge">{entry.kind}</span>
                   <div className="row" style={{ gap: 2 }}>
                     <span style={{ fontSize: 10, color: "var(--text-muted)" }}>{formatRelativeTime(entry.created_at)}</span>
+                    {(onSendToToolbox || onSendToHttp) && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon sm"
+                        title="Apri in Toolbox / HTTP"
+                        onClick={() => handleRouteClip(entry)}
+                      >
+                        <ArrowUpRight size={11} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-ghost btn-icon sm"

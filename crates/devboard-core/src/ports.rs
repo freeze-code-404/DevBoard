@@ -1,8 +1,8 @@
 use crate::os::command_no_window;
-use crate::telemetry::is_protected_process;
+use crate::telemetry::{is_protected_process, snapshot_process_map};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use sysinfo::{Pid, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +44,7 @@ fn classify_port(port: u16, proc_name: &str) -> String {
         || lower.contains("redis")
         || lower.contains("mongo")
         || lower.contains("sqlite")
+        || lower.contains("mariadb")
     {
         return "db".into();
     }
@@ -63,10 +64,17 @@ fn classify_port(port: u16, proc_name: &str) -> String {
         || lower.contains("php")
         || lower.contains("bun")
         || lower.contains("deno")
+        || lower.contains("nginx")
+        || lower.contains("caddy")
     {
         return "dev".into();
     }
-    if port < 1024 || lower.contains("systemd") || lower.contains("svchost") || lower.contains("sshd") {
+    if port < 1024
+        || lower.contains("systemd")
+        || lower.contains("svchost")
+        || lower.contains("sshd")
+        || lower == "system"
+    {
         return "system".into();
     }
     "other".into()
@@ -74,26 +82,7 @@ fn classify_port(port: u16, proc_name: &str) -> String {
 
 pub fn list_listening_ports() -> Result<Vec<PortEntry>, String> {
     let raw_ports = collect_raw_ports()?;
-
-    let mut sys = System::new_all();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-
-    let mut proc_map: HashMap<u32, (String, String, String, u64, f32)> = HashMap::new();
-    for (pid, p) in sys.processes() {
-        let pid_u32 = pid.as_u32();
-        let name = p.name().to_string_lossy().to_string();
-        let cmd = p
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let exe = p
-            .exe()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default();
-        proc_map.insert(pid_u32, (name, cmd, exe, p.memory(), p.cpu_usage()));
-    }
+    let proc_map = snapshot_process_map();
 
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
@@ -145,10 +134,29 @@ fn collect_raw_ports() -> Result<Vec<RawPort>, String> {
     #[cfg(target_os = "windows")]
     {
         let mut all = Vec::new();
-        if let Ok(out) = command_no_window("netstat").args(["-ano", "-p", "TCP"]).output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            all.extend(parse_windows_netstat(&txt));
+        // Primary locale-independent TCP listener query via PowerShell
+        if let Ok(out) = command_no_window("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                all.extend(parse_windows_ps_tcp_json(&txt));
+            }
         }
+        // Fallback TCP via localized-aware netstat if PowerShell returned nothing
+        if all.is_empty() {
+            if let Ok(out) = command_no_window("netstat").args(["-ano", "-p", "TCP"]).output() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                all.extend(parse_windows_netstat(&txt));
+            }
+        }
+        // Always include UDP listeners
         if let Ok(out) = command_no_window("netstat").args(["-ano", "-p", "UDP"]).output() {
             let txt = String::from_utf8_lossy(&out.stdout);
             all.extend(parse_windows_netstat(&txt));
@@ -193,6 +201,68 @@ fn split_addr_port(endpoint: &str) -> Option<(String, u16)> {
 }
 
 #[allow(dead_code)]
+pub(crate) fn parse_windows_ps_tcp_json(output: &str) -> Vec<RawPort> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return vec![];
+    }
+    let val: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return vec![],
+    };
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => vec![],
+    };
+    let mut rows = Vec::new();
+    for item in items {
+        let Some(port) = item["LocalPort"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            continue;
+        };
+        let addr = item["LocalAddress"].as_str().unwrap_or("0.0.0.0").to_string();
+        let pid = item["OwningProcess"].as_u64().and_then(|p| u32::try_from(p).ok());
+        rows.push(RawPort {
+            protocol: "TCP".into(),
+            local_addr: addr,
+            port,
+            state: "LISTEN".into(),
+            pid,
+            process_hint: None,
+        });
+    }
+    rows
+}
+
+fn is_windows_listening_state(state: &str, foreign: &str) -> bool {
+    let upper = state.trim().to_uppercase();
+    const KNOWN_STATES: &[&str] = &[
+        "LISTENING",
+        "LISTEN",
+        "IN ASCOLTO", // Italian Windows
+        "ABHÖREN",    // German Windows
+        "ABHOREN",
+        "ÉCOUTE",     // French Windows
+        "ECOUTE",
+        "ESCUCHANDO", // Spanish Windows
+        "OUVINDO",    // Portuguese Windows
+        "NASŁUCHIWANIE",
+    ];
+    if KNOWN_STATES.iter().any(|s| upper == *s) {
+        return true;
+    }
+    // Locale-agnostic fallback: foreign endpoint is 0.0.0.0:0 or [::]:0 and state is not TIME_WAIT/CLOSE_WAIT/ESTABLISHED
+    let is_zero_foreign = foreign == "0.0.0.0:0" || foreign == "[::]:0" || foreign == "*:*";
+    is_zero_foreign
+        && !upper.contains("ESTAB")
+        && !upper.contains("WAIT")
+        && !upper.contains("SYN")
+        && !upper.contains("FIN")
+        && !upper.contains("CLOS")
+}
+
+/// Locale-safe Windows `netstat -ano` parser (handles multi-word states like Italian `IN ASCOLTO`).
+#[allow(dead_code)]
 pub(crate) fn parse_windows_netstat(output: &str) -> Vec<RawPort> {
     let mut rows = Vec::new();
     for line in output.lines() {
@@ -202,23 +272,27 @@ pub(crate) fn parse_windows_netstat(output: &str) -> Vec<RawPort> {
         }
         let proto = cols[0].to_uppercase();
         if proto == "TCP" && cols.len() >= 5 {
-            if !cols[3].eq_ignore_ascii_case("LISTENING") {
+            // PID is always the last numeric token; state is everything between foreign addr (cols[2]) and PID.
+            let Some(pid) = cols.last().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let state_text = cols[3..cols.len() - 1].join(" ");
+            if !is_windows_listening_state(&state_text, cols[2]) {
                 continue;
             }
             if let Some((addr, port)) = split_addr_port(cols[1]) {
-                let pid = cols[4].parse::<u32>().ok();
                 rows.push(RawPort {
                     protocol: "TCP".into(),
                     local_addr: addr,
                     port,
                     state: "LISTEN".into(),
-                    pid,
+                    pid: Some(pid),
                     process_hint: None,
                 });
             }
         } else if proto == "UDP" && cols.len() >= 4 {
             if let Some((addr, port)) = split_addr_port(cols[1]) {
-                let pid = cols[3].parse::<u32>().ok();
+                let pid = cols.last().and_then(|s| s.parse::<u32>().ok());
                 rows.push(RawPort {
                     protocol: "UDP".into(),
                     local_addr: addr,
@@ -414,25 +488,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_windows_netstat_output() {
+    fn parses_windows_netstat_output_english_and_italian() {
         let sample = r#"
-Active Connections
+Connessioni attive
 
-  Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:3000           0.0.0.0:0              LISTENING       12480
+  Proto  Indirizzo locale       Indirizzo esterno      Stato           PID
+  TCP    0.0.0.0:3000           0.0.0.0:0              IN ASCOLTO      12480
   TCP    127.0.0.1:5432         0.0.0.0:0              LISTENING       4100
   TCP    192.168.1.5:50234      140.82.121.4:443       ESTABLISHED     9876
-  TCP    [::]:8080              [::]:0                 LISTENING       5512
+  TCP    [::]:8080              [::]:0                 IN ASCOLTO      5512
   UDP    0.0.0.0:5353           *:*                                    2212
 "#;
         let parsed = parse_windows_netstat(sample);
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].port, 3000);
         assert_eq!(parsed[0].pid, Some(12480));
+        assert_eq!(parsed[1].port, 5432);
         assert_eq!(parsed[2].port, 8080);
         assert_eq!(parsed[2].local_addr, "::");
+        assert_eq!(parsed[2].pid, Some(5512));
         assert_eq!(parsed[3].protocol, "UDP");
         assert_eq!(parsed[3].port, 5353);
+    }
+
+    #[test]
+    fn parses_windows_powershell_tcp_json() {
+        let single = r#"{"LocalAddress":"127.0.0.1","LocalPort":5173,"OwningProcess":8821}"#;
+        let p1 = parse_windows_ps_tcp_json(single);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].port, 5173);
+        assert_eq!(p1[0].pid, Some(8821));
+
+        let multi = r#"[{"LocalAddress":"0.0.0.0","LocalPort":3000,"OwningProcess":101},{"LocalAddress":"::","LocalPort":8080,"OwningProcess":202}]"#;
+        let p2 = parse_windows_ps_tcp_json(multi);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p2[1].port, 8080);
     }
 
     #[test]

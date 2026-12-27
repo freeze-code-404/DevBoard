@@ -225,6 +225,21 @@ pub fn diff_env_files(env_path: &str, example_path: &str) -> Result<EnvDiffResul
     })
 }
 
+pub fn create_env_from_example(example_path: &str) -> Result<String, String> {
+    let src = Path::new(example_path);
+    if !src.is_file() {
+        return Err(format!("File template non trovato: {example_path}"));
+    }
+    let parent = src.parent().ok_or("Percorso padre non valido")?;
+    let dest = parent.join(".env");
+    if dest.exists() {
+        return Err(format!("Esiste già un file {}", dest.display()));
+    }
+    let content = std::fs::read_to_string(src).map_err(|e| format!("Errore lettura: {e}"))?;
+    std::fs::write(&dest, content).map_err(|e| format!("Errore scrittura .env: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +260,20 @@ mod tests {
         assert_eq!(extra, vec!["EXTRA_FLAG"]);
         assert_eq!(empty, vec!["EMPTY_VAR"]);
         assert_eq!(matched, 2);
+    }
+
+    #[test]
+    fn creates_env_from_example_once() {
+        let base = std::env::temp_dir().join(format!("devboard-env-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let ex = base.join(".env.example");
+        std::fs::write(&ex, "PORT=3000\nAPI_KEY=demo\n").unwrap();
+
+        let created = create_env_from_example(&ex.to_string_lossy()).unwrap();
+        assert!(Path::new(&created).is_file());
+        // Second call must refuse to overwrite existing .env
+        assert!(create_env_from_example(&ex.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

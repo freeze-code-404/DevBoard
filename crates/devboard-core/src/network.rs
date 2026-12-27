@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
+use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 use x509_parser::prelude::*;
@@ -51,13 +53,29 @@ pub struct TlsCertResult {
     pub days_remaining: i64,
     pub is_expired: bool,
     pub sans: Vec<String>,
+    #[serde(default)]
+    pub trust_warning: Option<String>,
     pub error: Option<String>,
+}
+
+pub(crate) fn substitute_vars(input: &str, vars: &[KeyValuePair]) -> String {
+    let mut out = input.to_string();
+    for kv in vars {
+        if kv.enabled && !kv.key.trim().is_empty() {
+            let needle = format!("{{{{{}}}}}", kv.key.trim());
+            out = out.replace(&needle, &kv.value);
+        }
+    }
+    out
 }
 
 pub async fn send_http_request(
     storage: &Storage,
     req: SavedHttpRequest,
 ) -> HttpResponseResult {
+    let store_snapshot = storage.load_http_store();
+    let env_vars = &store_snapshot.env_vars;
+
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(false)
@@ -81,7 +99,8 @@ pub async fn send_http_request(
     let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
         .unwrap_or(reqwest::Method::GET);
 
-    let mut url = match reqwest::Url::parse(req.url.trim()) {
+    let resolved_url = substitute_vars(req.url.trim(), env_vars);
+    let mut url = match reqwest::Url::parse(&resolved_url) {
         Ok(u) => u,
         Err(e) => {
             return HttpResponseResult {
@@ -92,7 +111,7 @@ pub async fn send_http_request(
                 headers: HashMap::new(),
                 body: String::new(),
                 content_type: String::new(),
-                error: Some(format!("URL non valido: {e}")),
+                error: Some(format!("URL non valido ({resolved_url}): {e}")),
             };
         }
     };
@@ -101,30 +120,42 @@ pub async fn send_http_request(
         let mut qp = url.query_pairs_mut();
         for p in &req.params {
             if p.enabled && !p.key.trim().is_empty() {
-                qp.append_pair(p.key.trim(), &p.value);
+                qp.append_pair(p.key.trim(), &substitute_vars(&p.value, env_vars));
             }
         }
     }
 
+    let mut has_content_type = false;
     let mut builder = client.request(method, url.clone());
     for KeyValuePair { key, value, enabled } in &req.headers {
         if *enabled && !key.trim().is_empty() {
-            builder = builder.header(key.trim(), value.as_str());
+            if key.trim().eq_ignore_ascii_case("content-type") {
+                has_content_type = true;
+            }
+            builder = builder.header(key.trim(), substitute_vars(value, env_vars));
         }
     }
 
     match req.auth_type.as_str() {
         "bearer" if !req.auth_token.trim().is_empty() => {
-            builder = builder.bearer_auth(req.auth_token.trim());
+            builder = builder.bearer_auth(substitute_vars(req.auth_token.trim(), env_vars));
         }
         "basic" if !req.auth_user.is_empty() => {
-            builder = builder.basic_auth(&req.auth_user, Some(&req.auth_pass));
+            builder = builder.basic_auth(
+                substitute_vars(&req.auth_user, env_vars),
+                Some(substitute_vars(&req.auth_pass, env_vars)),
+            );
         }
         _ => {}
     }
 
-    if !req.body.is_empty() && !matches!(req.method.to_uppercase().as_str(), "GET" | "HEAD") {
-        builder = builder.body(req.body.clone());
+    let resolved_body = substitute_vars(&req.body, env_vars);
+    if !resolved_body.is_empty() && !matches!(req.method.to_uppercase().as_str(), "GET" | "HEAD") {
+        let trimmed = resolved_body.trim();
+        if !has_content_type && ((trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'))) {
+            builder = builder.header("Content-Type", "application/json");
+        }
+        builder = builder.body(resolved_body);
     }
 
     let start = Instant::now();
@@ -170,7 +201,7 @@ pub async fn send_http_request(
         HttpHistoryEntry {
             id: Uuid::new_v4().to_string(),
             method: req.method.to_uppercase(),
-            url: req.url.clone(),
+            url: resolved_url,
             status: result.status,
             duration_ms: result.duration_ms,
             size_bytes: result.size_bytes,
@@ -219,6 +250,22 @@ pub async fn tcp_port_check(host: &str, port: u16, timeout_ms: u64) -> TcpCheckR
     }
 }
 
+pub async fn batch_port_scan(host: &str, ports: &[u16]) -> Vec<TcpCheckResult> {
+    let mut handles = Vec::new();
+    for &port in ports.iter().take(24) {
+        let h = host.to_string();
+        handles.push(tokio::spawn(async move { tcp_port_check(&h, port, 1200).await }));
+    }
+    let mut results = Vec::new();
+    for handle in handles {
+        if let Ok(res) = handle.await {
+            results.push(res);
+        }
+    }
+    results.sort_by_key(|r| r.port);
+    results
+}
+
 pub async fn dns_lookup(host: &str) -> DnsLookupResult {
     let clean = host
         .trim()
@@ -250,6 +297,108 @@ pub async fn dns_lookup(host: &str) -> DnsLookupResult {
     }
 }
 
+/// Diagnostic-only certificate verifier used strictly as a fallback in `inspect_tls_cert`
+/// so expired or self-signed certificates can still be inspected and reported with `trust_warning`.
+#[derive(Debug)]
+struct DiagnosticNoVerify;
+
+impl ServerCertVerifier for DiagnosticNoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+async fn fetch_peer_leaf_cert(
+    clean_host: &str,
+    port: u16,
+    strict: bool,
+) -> Result<Vec<u8>, String> {
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = if strict {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("Errore configurazione TLS: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("Errore configurazione TLS: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(DiagnosticNoVerify))
+            .with_no_client_auth()
+    };
+
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name = ServerName::try_from(clean_host.to_string())
+        .map_err(|e| format!("Hostname non valido: {e}"))?;
+
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(6),
+        TcpStream::connect(format!("{clean_host}:{port}")),
+    )
+    .await
+    .map_err(|_| "Timeout connessione TLS.".to_string())?
+    .map_err(|e| format!("Connessione TCP fallita: {e}"))?;
+
+    let stream = tokio::time::timeout(
+        Duration::from_secs(6),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "Timeout handshake TLS.".to_string())?
+    .map_err(|e| format!("Handshake TLS fallito: {e}"))?;
+
+    let (_, session) = stream.get_ref();
+    let certs = session
+        .peer_certificates()
+        .ok_or("Nessun certificato restituito dal server.")?;
+    let leaf = certs.first().ok_or("Catena certificati vuota.")?;
+    Ok(leaf.as_ref().to_vec())
+}
+
 pub async fn inspect_tls_cert(host: &str, port: u16) -> TlsCertResult {
     let clean_host = host
         .trim()
@@ -274,58 +423,19 @@ pub async fn inspect_tls_cert(host: &str, port: u16) -> TlsCertResult {
         days_remaining: 0,
         is_expired: false,
         sans: vec![],
+        trust_warning: None,
         error: Some(err),
     };
 
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Keep ring provider so Windows builds stay free of external OpenSSL/NASM toolchains.
-    #[allow(deprecated)]
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = match ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-    {
-        Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
-        Err(e) => return empty(format!("Errore configurazione TLS: {e}")),
-    };
-    let connector = TlsConnector::from(Arc::new(config));
-
-    let server_name = match ServerName::try_from(clean_host.clone()) {
-        Ok(n) => n,
-        Err(e) => return empty(format!("Hostname non valido: {e}")),
+    let (leaf_der, trust_warning) = match fetch_peer_leaf_cert(&clean_host, port, true).await {
+        Ok(der) => (der, None),
+        Err(strict_err) => match fetch_peer_leaf_cert(&clean_host, port, false).await {
+            Ok(der) => (der, Some(strict_err)),
+            Err(_) => return empty(strict_err),
+        },
     };
 
-    let tcp = match tokio::time::timeout(
-        Duration::from_secs(6),
-        TcpStream::connect(format!("{clean_host}:{port}")),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return empty(format!("Connessione TCP fallita: {e}")),
-        Err(_) => return empty("Timeout connessione TLS.".into()),
-    };
-
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(6),
-        connector.connect(server_name, tcp),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return empty(format!("Handshake TLS fallito: {e}")),
-        Err(_) => return empty("Timeout handshake TLS.".into()),
-    };
-
-    let (_, session) = stream.get_ref();
-    let Some(certs) = session.peer_certificates() else {
-        return empty("Nessun certificato restituito dal server.".into());
-    };
-    let Some(leaf) = certs.first() else {
-        return empty("Catena certificati vuota.".into());
-    };
-
-    let (_, parsed) = match X509Certificate::from_der(leaf.as_ref()) {
+    let (_, parsed) = match X509Certificate::from_der(&leaf_der) {
         Ok(res) => res,
         Err(e) => return empty(format!("Impossibile leggere certificato X.509: {e}")),
     };
@@ -353,7 +463,7 @@ pub async fn inspect_tls_cert(host: &str, port: u16) -> TlsCertResult {
     TlsCertResult {
         host: clean_host,
         port,
-        valid: days_remaining >= 0,
+        valid: days_remaining >= 0 && trust_warning.is_none(),
         subject: parsed.subject().to_string(),
         issuer: parsed.issuer().to_string(),
         valid_from: fmt_ts(not_before_ts),
@@ -361,6 +471,34 @@ pub async fn inspect_tls_cert(host: &str, port: u16) -> TlsCertResult {
         days_remaining,
         is_expired: days_remaining < 0,
         sans,
+        trust_warning,
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitutes_http_env_vars() {
+        let vars = vec![
+            KeyValuePair { key: "BASE_URL".into(), value: "http://127.0.0.1:8080".into(), enabled: true },
+            KeyValuePair { key: "DISABLED".into(), value: "secret".into(), enabled: false },
+        ];
+        assert_eq!(
+            substitute_vars("{{BASE_URL}}/v1/{{DISABLED}}", &vars),
+            "http://127.0.0.1:8080/v1/{{DISABLED}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_port_scan_detects_open_ephemeral_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        let results = batch_port_scan("127.0.0.1", &[open_port, 1]).await;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|r| r.port == open_port && r.open));
+        assert!(results.iter().any(|r| r.port == 1 && !r.open));
     }
 }

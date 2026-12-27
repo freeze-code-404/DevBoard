@@ -5,6 +5,7 @@ import { StatusBar } from "./components/StatusBar";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { PathPickerModal } from "./components/PathPickerModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastContainer } from "./components/ToastContainer";
 import { ProjectsView } from "./modules/ProjectsView";
 import { PortsView } from "./modules/PortsView";
@@ -80,6 +81,7 @@ export default function App() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Cross-module navigation handoffs
@@ -104,7 +106,11 @@ export default function App() {
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, 3600);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
   useEffect(() => {
@@ -150,9 +156,7 @@ export default function App() {
     try {
       const res = await backend.getClipboardState();
       setClipboardHistory(res.history);
-      if (res.current) {
-        setSmartClip(detectSmartClipboard(res.current));
-      }
+      setSmartClip(res.current ? detectSmartClipboard(res.current) : null);
     } catch {
       /* ignore */
     }
@@ -184,30 +188,44 @@ export default function App() {
     })();
   }, []);
 
-  // Light background polling
+  // Visibility-aware background polling + live focus refresh (Smart Clipboard!)
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (document.hidden) return;
       refreshPorts();
       refreshTasks();
     }, 6000);
     const devId = window.setInterval(() => {
+      if (document.hidden) return;
       refreshDevices();
     }, 8000);
+    const onFocus = () => {
+      refreshClipboard();
+      refreshPorts();
+      refreshTasks();
+    };
+    window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(id);
       window.clearInterval(devId);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [refreshPorts, refreshTasks, refreshDevices]);
+  }, [refreshPorts, refreshTasks, refreshDevices, refreshClipboard]);
 
   // Global IDE keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setShortcutsOpen(false);
         setPaletteOpen((p) => !p);
       } else if ((e.ctrlKey || e.metaKey) && e.key === "`") {
         e.preventDefault();
         setConsoleOpen((o) => !o);
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "/" || e.key === "?")) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setShortcutsOpen((s) => !s);
       } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setActiveModule("settings");
@@ -288,6 +306,16 @@ export default function App() {
     }
   };
 
+  const removeManualProject = async (path: string) => {
+    if (!settings.manual_projects.includes(path)) return;
+    await saveSettings({
+      ...settings,
+      manual_projects: settings.manual_projects.filter((p) => p !== path),
+    });
+    if (selectedProjectPath === path) setSelectedProjectPath(null);
+    toast("info", "Progetto manuale rimosso dalla lista.");
+  };
+
   const handleRunTask = async (label: string, command: string, cwd: string) => {
     try {
       const summary = await backend.startTask(label, command, cwd);
@@ -325,6 +353,12 @@ export default function App() {
     }
   };
 
+  const sendToToolbox = (subTool: ToolboxSubId, payload: string) => {
+    setToolboxSubTool(subTool);
+    setToolboxPayload(payload);
+    setActiveModule("toolbox");
+  };
+
   const authorizedDevices = adbStatus?.devices.filter((d) => d.state === "device") ?? [];
   const runningTasksCount = tasks.filter((t) => t.status === "running").length;
   const dirtyProjectsCount = projects.filter((p) => p.git.dirty_count + p.git.untracked_count > 0).length;
@@ -337,6 +371,7 @@ export default function App() {
         theme={settings.theme}
         smartClip={smartClip}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleTheme={handleToggleTheme}
         onApplySmartClip={handleApplySmartClip}
       />
@@ -355,11 +390,13 @@ export default function App() {
             {activeModule === "projects" && (
               <ProjectsView
                 projects={projects}
+                manualProjects={settings.manual_projects}
                 selectedPath={selectedProjectPath}
                 onSelectPath={setSelectedProjectPath}
                 onRefresh={refreshProjects}
                 onAddRoot={addRootFolder}
                 onAddProjectFolder={addSingleProject}
+                onRemoveManualProject={removeManualProject}
                 onRunTask={handleRunTask}
                 onOpenEnv={(p) => {
                   setEnvIncomingProject(p);
@@ -419,6 +456,7 @@ export default function App() {
               <CommandBookView
                 snippets={snippets}
                 projects={projects}
+                connectedDeviceSerial={authorizedDevices[0]?.serial ?? null}
                 selectedSnippetId={selectedSnippetId}
                 onSelectSnippetId={setSelectedSnippetId}
                 onSaveSnippets={async (next) => {
@@ -438,6 +476,7 @@ export default function App() {
                   setHttpIncomingUrl(null);
                   setHttpIncomingCurl(null);
                 }}
+                onSendToToolbox={sendToToolbox}
                 onToast={toast}
               />
             )}
@@ -464,6 +503,11 @@ export default function App() {
                 onRefreshClipboard={refreshClipboard}
                 onToggleClipboardPause={handleToggleClipboardPause}
                 onClipboardUpdate={setClipboardHistory}
+                onSendToToolbox={sendToToolbox}
+                onSendToHttp={(curl) => {
+                  setHttpIncomingCurl(curl);
+                  setActiveModule("http");
+                }}
                 onToast={toast}
               />
             )}
@@ -479,6 +523,7 @@ export default function App() {
                 adbStatus={adbStatus}
                 onSave={saveSettings}
                 onAddRoot={addRootFolder}
+                onAddManualProject={addSingleProject}
                 onRefreshDevices={refreshDevices}
                 onToast={toast}
               />
@@ -492,6 +537,7 @@ export default function App() {
             onSelectTask={setActiveTaskId}
             onClose={() => setConsoleOpen(false)}
             onTasksChanged={refreshTasks}
+            onRerunTask={handleRunTask}
             onToast={toast}
           />
         </div>
@@ -536,7 +582,10 @@ export default function App() {
         }}
         onToggleTheme={handleToggleTheme}
         onToggleConsole={() => setConsoleOpen((o) => !o)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <PathPickerModal
         open={pathPicker.open}
@@ -547,7 +596,7 @@ export default function App() {
         onClose={() => setPathPicker((p) => ({ ...p, open: false }))}
       />
 
-      <ToastContainer toasts={toasts} />
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

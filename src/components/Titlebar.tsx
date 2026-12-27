@@ -1,5 +1,5 @@
 import React from "react";
-import { Search, Sun, Moon, Sparkles, Minus, Square, X } from "lucide-react";
+import { Search, Sun, Moon, Sparkles, Keyboard, Minus, Square, X } from "lucide-react";
 import type { ModuleId } from "../lib/types";
 import type { SmartClipboardSuggestion } from "../lib/toolbox";
 import { MODULE_LABELS } from "../lib/i18n";
@@ -11,6 +11,7 @@ interface TitlebarProps {
   theme: string;
   smartClip: SmartClipboardSuggestion | null;
   onOpenPalette: () => void;
+  onOpenShortcuts: () => void;
   onToggleTheme: () => void;
   onApplySmartClip: (s: SmartClipboardSuggestion) => void;
 }
@@ -21,6 +22,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   theme,
   smartClip,
   onOpenPalette,
+  onOpenShortcuts,
   onToggleTheme,
   onApplySmartClip,
 }) => {
@@ -83,6 +85,16 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             <span className="truncate">{smartClip.label}</span>
           </button>
         )}
+
+        <button
+          id="open-shortcuts-btn"
+          type="button"
+          className="btn btn-ghost btn-icon"
+          title={lang === "en" ? "Keyboard shortcuts (Ctrl+/)" : "Scorciatoie da tastiera (Ctrl+/)"}
+          onClick={onOpenShortcuts}
+        >
+          <Keyboard size={14} />
+        </button>
 
         <button
           id="toggle-theme-btn"

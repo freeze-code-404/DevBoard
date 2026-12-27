@@ -10,7 +10,8 @@ use devboard_core::{
     devices::{self, DeployOptions},
     docker, env_inspector, network, os, ports, projects,
     storage::{
-        AppSettings, DevBoardBackup, ProjectMeta, SavedHttpRequest, ScratchpadTab, Snippet,
+        AppSettings, DevBoardBackup, KeyValuePair, ProjectMeta, SavedHttpRequest, ScratchpadTab,
+        Snippet,
     },
     telemetry, AppState,
 };
@@ -193,6 +194,40 @@ async fn save_project_meta(
 ) -> impl IntoResponse {
     match projects::update_project_meta(&state.storage, &req.path, req.meta) {
         Ok(m) => (StatusCode::OK, Json(serde_json::to_value(m).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitDetailsQuery {
+    path: String,
+}
+
+async fn project_git_details(Query(q): Query<GitDetailsQuery>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || projects::get_git_details(&q.path))
+        .await
+        .unwrap();
+    match res {
+        Ok(d) => (StatusCode::OK, Json(serde_json::to_value(d).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitActionReq {
+    path: String,
+    action: String,
+    arg: Option<String>,
+}
+
+async fn project_git_action(Json(req): Json<GitActionReq>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        projects::git_quick_action(&req.path, &req.action, req.arg.as_deref())
+    })
+    .await
+    .unwrap();
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
         Err(e) => err_resp(e),
     }
 }
@@ -506,6 +541,7 @@ struct DeviceActionReq {
     serial: Option<String>,
     action: String,
     value: Option<String>,
+    dest: Option<String>,
     port: Option<u16>,
 }
 
@@ -516,9 +552,12 @@ async fn device_action(
     let adb = state.storage.load_settings().adb_path;
     let serial = req.serial.unwrap_or_default();
     let value = req.value.unwrap_or_default();
+    let dest = req.dest.unwrap_or_else(|| "/sdcard/Download/".into());
     let res = match req.action.as_str() {
         "open_url" => devices::open_url_on_device(&adb, &serial, &value),
         "input_text" => devices::input_text_on_device(&adb, &serial, &value),
+        "keyevent" => devices::send_keyevent(&adb, &serial, &value),
+        "push_file" => devices::push_file_to_device(&adb, &serial, &value, &dest),
         "enable_wifi" => devices::enable_wifi_adb(&adb, &serial, req.port.unwrap_or(5555)),
         "connect_wifi" => devices::connect_wifi_adb(&adb, &value),
         "shell" => devices::run_adb_shell(&adb, &serial, &value),
@@ -629,6 +668,27 @@ async fn http_store_save(
     }
 }
 
+async fn http_env_save(
+    State(state): State<AppState>,
+    Json(env_vars): Json<Vec<KeyValuePair>>,
+) -> impl IntoResponse {
+    let mut store = state.storage.load_http_store();
+    store.env_vars = env_vars;
+    match state.storage.save_http_store(&store) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::to_value(store).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn http_history_clear(State(state): State<AppState>) -> impl IntoResponse {
+    let mut store = state.storage.load_http_store();
+    store.history.clear();
+    match state.storage.save_http_store(&store) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::to_value(store).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
 async fn http_send(
     State(state): State<AppState>,
     Json(req): Json<SavedHttpRequest>,
@@ -646,6 +706,16 @@ struct NetQuery {
 
 async fn net_tcp(Query(q): Query<NetQuery>) -> impl IntoResponse {
     Json(network::tcp_port_check(&q.host, q.port.unwrap_or(80), q.timeout_ms.unwrap_or(3000)).await)
+}
+
+#[derive(Deserialize)]
+struct NetScanReq {
+    host: String,
+    ports: Vec<u16>,
+}
+
+async fn net_scan(Json(req): Json<NetScanReq>) -> impl IntoResponse {
+    Json(network::batch_port_scan(&req.host, &req.ports).await)
 }
 
 async fn net_dns(Query(q): Query<NetQuery>) -> impl IntoResponse {
@@ -700,6 +770,18 @@ struct EnvDiffQuery {
 async fn env_diff(Query(q): Query<EnvDiffQuery>) -> impl IntoResponse {
     match env_inspector::diff_env_files(&q.env_path, &q.example_path) {
         Ok(d) => (StatusCode::OK, Json(serde_json::to_value(d).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnvCreateReq {
+    example_path: String,
+}
+
+async fn env_create_from_example(Json(req): Json<EnvCreateReq>) -> impl IntoResponse {
+    match env_inspector::create_env_from_example(&req.example_path) {
+        Ok(path) => (StatusCode::OK, Json(json!({ "ok": true, "path": path }))),
         Err(e) => err_resp(e),
     }
 }
@@ -791,6 +873,8 @@ async fn main() {
         .route("/ports/kill", post(kill_port_process))
         .route("/projects", get(list_projects))
         .route("/projects/meta", post(save_project_meta))
+        .route("/projects/git", get(project_git_details))
+        .route("/projects/git/action", post(project_git_action))
         .route("/tasks", get(list_tasks))
         .route("/tasks/start", post(start_task))
         .route("/tasks/logs", get(task_logs))
@@ -815,14 +899,18 @@ async fn main() {
         .route("/clipboard", get(get_clipboard).post(clipboard_action))
         .route("/http/store", get(http_store_get))
         .route("/http/saved", post(http_store_save))
+        .route("/http/env", post(http_env_save))
+        .route("/http/history/clear", post(http_history_clear))
         .route("/http/send", post(http_send))
         .route("/net/tcp", get(net_tcp))
+        .route("/net/scan", post(net_scan))
         .route("/net/dns", get(net_dns))
         .route("/net/tls", get(net_tls))
         .route("/env/list", get(env_list))
         .route("/env/read", get(env_read))
         .route("/env/write", post(env_write))
         .route("/env/diff", get(env_diff))
+        .route("/env/create-from-example", post(env_create_from_example))
         .route("/cleaner/scan", post(cleaner_scan))
         .route("/cleaner/trash", post(cleaner_trash))
         .route("/docker", get(docker_list))

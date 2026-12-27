@@ -80,6 +80,26 @@ export interface GitInfo {
   last_commit_time?: number | null;
 }
 
+export interface GitFileChange {
+  status: string;
+  path: string;
+}
+
+export interface GitCommitBrief {
+  hash: string;
+  message: string;
+  author: string;
+  timestamp: number;
+}
+
+export interface GitDetails {
+  branch: string;
+  branches: string[];
+  changes: GitFileChange[];
+  recent_commits: GitCommitBrief[];
+  remote_url: string;
+}
+
 export interface DiscoveredScript {
   name: string;
   command: string;
@@ -196,6 +216,7 @@ export interface DeployTargetInspection {
   exists: boolean;
   target_type:
     | "apk"
+    | "split_apks"
     | "zip_with_apks"
     | "gradle_android"
     | "flutter"
@@ -206,6 +227,7 @@ export interface DeployTargetInspection {
   name: string;
   size_bytes: number;
   apks_found: string[];
+  detected_package?: string | null;
   recommended_action: string;
   summary: string;
 }
@@ -309,6 +331,7 @@ export interface HttpHistoryEntry {
 export interface HttpStore {
   saved: SavedHttpRequest[];
   history: HttpHistoryEntry[];
+  env_vars: KeyValuePair[];
 }
 
 export interface HttpResponseResult {
@@ -348,6 +371,7 @@ export interface TlsCertResult {
   days_remaining: number;
   is_expired: boolean;
   sans: string[];
+  trust_warning?: string | null;
   error: string | null;
 }
 

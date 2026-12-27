@@ -1,5 +1,5 @@
 use crate::os::{command_no_window, find_executable, tokio_command_no_window};
-use crate::runner::RunnerManager;
+use crate::runner::{kill_tree, RunnerManager};
 use crate::storage::{DeployHistoryEntry, Storage};
 use base64::Engine;
 use chrono::Utc;
@@ -7,7 +7,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -42,10 +46,12 @@ pub struct AndroidDevice {
 pub struct DeployTargetInspection {
     pub path: String,
     pub exists: bool,
-    pub target_type: String, // "apk" | "zip_with_apks" | "gradle_android" | "flutter" | "web_static" | "web_project" | "unknown"
+    pub target_type: String, // "apk" | "split_apks" | "zip_with_apks" | "gradle_android" | "flutter" | "web_static" | "web_project" | "unknown"
     pub name: String,
     pub size_bytes: u64,
     pub apks_found: Vec<String>,
+    #[serde(default)]
+    pub detected_package: Option<String>,
     pub recommended_action: String,
     pub summary: String,
 }
@@ -146,6 +152,100 @@ pub fn detect_adb(custom_path: &str) -> Option<PathBuf> {
     }
 
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn detect_aapt2() -> Option<PathBuf> {
+    let bin = if cfg!(target_os = "windows") { "aapt2.exe" } else { "aapt2" };
+    if let Some(p) = find_executable(bin) {
+        return Some(p);
+    }
+    let mut sdk_roots = Vec::new();
+    for k in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(v) = std::env::var(k) {
+            sdk_roots.push(PathBuf::from(v));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        sdk_roots.push(PathBuf::from(local).join("Android").join("Sdk"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(base) = directories::BaseDirs::new() {
+        sdk_roots.push(base.home_dir().join("Library/Android/sdk"));
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        sdk_roots.push(PathBuf::from("/opt/android-sdk"));
+        if let Some(base) = directories::BaseDirs::new() {
+            sdk_roots.push(base.home_dir().join("Android/Sdk"));
+        }
+    }
+
+    for sdk in sdk_roots {
+        let bt = sdk.join("build-tools");
+        if let Ok(read) = std::fs::read_dir(bt) {
+            let mut vers: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+            vers.sort();
+            vers.reverse();
+            for v in vers {
+                let candidate = v.join(bin);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_package_from_apk(apk: &Path) -> Option<String> {
+    let aapt2 = detect_aapt2()?;
+    let out = command_no_window(&aapt2.to_string_lossy())
+        .args(["dump", "packagename", &apk.to_string_lossy()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pkg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !pkg.is_empty() && pkg.contains('.') {
+        Some(pkg)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detect_package_from_project_dir(dir: &Path) -> Option<String> {
+    let app_id_re = Regex::new(r#"applicationId\s*=?\s*["']([A-Za-z0-9_.]+)["']"#).ok()?;
+    let pkg_re = Regex::new(r#"package\s*=\s*["']([A-Za-z0-9_.]+)["']"#).ok()?;
+
+    let gradle_candidates = [
+        dir.join("app/build.gradle.kts"),
+        dir.join("app/build.gradle"),
+        dir.join("android/app/build.gradle.kts"),
+        dir.join("android/app/build.gradle"),
+    ];
+    for g in gradle_candidates {
+        if let Ok(raw) = std::fs::read_to_string(&g) {
+            if let Some(cap) = app_id_re.captures(&raw) {
+                return Some(cap[1].to_string());
+            }
+        }
+    }
+
+    let manifest_candidates = [
+        dir.join("app/src/main/AndroidManifest.xml"),
+        dir.join("android/app/src/main/AndroidManifest.xml"),
+        dir.join("AndroidManifest.xml"),
+    ];
+    for m in manifest_candidates {
+        if let Ok(raw) = std::fs::read_to_string(&m) {
+            if let Some(cap) = pkg_re.captures(&raw) {
+                return Some(cap[1].to_string());
+            }
+        }
+    }
+    None
 }
 
 fn require_adb(custom_path: &str) -> Result<PathBuf, String> {
@@ -273,7 +373,6 @@ pub(crate) fn parse_battery_dump(output: &str) -> (Option<u8>, bool, Option<f32>
         if let Some(v) = t.strip_prefix("level:") {
             level = v.trim().parse::<u8>().ok();
         } else if let Some(v) = t.strip_prefix("status:") {
-            // 2 = charging, 5 = full
             let code = v.trim();
             charging = code == "2" || code == "5";
         } else if let Some(v) = t.strip_prefix("temperature:") {
@@ -344,6 +443,16 @@ pub fn restart_adb_server(custom_adb: &str) -> Result<String, String> {
     }
 }
 
+fn looks_like_split_apks(apks: &[String]) -> bool {
+    if apks.len() < 2 {
+        return false;
+    }
+    apks.iter().any(|a| {
+        let lower = a.to_lowercase();
+        lower.ends_with("base.apk") || lower.contains("split_config") || lower.contains("config.")
+    })
+}
+
 pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
     let p = Path::new(raw_path.trim());
     let name = p
@@ -359,6 +468,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             name,
             size_bytes: 0,
             apks_found: vec![],
+            detected_package: None,
             recommended_action: "Percorso non trovato".into(),
             summary: "Il file o la cartella specificata non esiste.".into(),
         };
@@ -375,6 +485,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             .unwrap_or_default();
 
         if ext == "apk" {
+            let detected_package = detect_package_from_apk(p);
             return DeployTargetInspection {
                 path: raw_path.into(),
                 exists: true,
@@ -382,12 +493,13 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                 name,
                 size_bytes,
                 apks_found: vec![raw_path.into()],
+                detected_package,
                 recommended_action: "Installazione diretta via adb install".into(),
                 summary: "Pacchetto Android pronto per il deploy USB.".into(),
             };
         }
 
-        if ext == "zip" {
+        if matches!(ext.as_str(), "zip" | "apks" | "xapk") {
             let mut apks = Vec::new();
             let mut has_gradle = false;
             let mut has_flutter = false;
@@ -414,19 +526,27 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             }
 
             if !apks.is_empty() {
+                let is_split = ext == "apks" || ext == "xapk" || looks_like_split_apks(&apks);
                 return DeployTargetInspection {
                     path: raw_path.into(),
                     exists: true,
-                    target_type: "zip_with_apks".into(),
+                    target_type: if is_split { "split_apks".into() } else { "zip_with_apks".into() },
                     name,
                     size_bytes,
-                    summary: if apks.len() == 1 {
+                    detected_package: None,
+                    summary: if is_split {
+                        format!("Bundle Split-APK con {} pacchetti (install-multiple).", apks.len())
+                    } else if apks.len() == 1 {
                         "Archivio ZIP con 1 file APK rilevato.".into()
                     } else {
                         format!("Archivio ZIP con {} file APK rilevati.", apks.len())
                     },
                     apks_found: apks,
-                    recommended_action: "Estrazione sicura e installazione APK via USB".into(),
+                    recommended_action: if is_split {
+                        "Estrazione sicura e installazione multipla (adb install-multiple)".into()
+                    } else {
+                        "Estrazione sicura e installazione APK via USB".into()
+                    },
                 };
             }
             if has_flutter {
@@ -437,6 +557,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     name,
                     size_bytes,
                     apks_found: vec![],
+                    detected_package: None,
                     recommended_action: "Estrai, compila flutter build apk --debug e installa".into(),
                     summary: "Archivio contenente progetto Flutter.".into(),
                 };
@@ -449,6 +570,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     name,
                     size_bytes,
                     apks_found: vec![],
+                    detected_package: None,
                     recommended_action: "Estrai, compila gradlew assembleDebug e installa".into(),
                     summary: "Archivio contenente progetto Android Gradle.".into(),
                 };
@@ -461,8 +583,9 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                     name,
                     size_bytes,
                     apks_found: vec![],
-                    recommended_action: "Estrai, avvia server HTTP locale + adb reverse + apri sul telefono".into(),
-                    summary: "Archivio web statico rilevato (index.html).".into(),
+                    detected_package: None,
+                    recommended_action: "Avvia server HTTP locale + adb reverse + apri sul browser Android".into(),
+                    summary: "Archivio web statico rilevato (index.html) — pronto per test live USB.".into(),
                 };
             }
             return DeployTargetInspection {
@@ -472,6 +595,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
                 name,
                 size_bytes,
                 apks_found: vec![],
+                detected_package: None,
                 recommended_action: "Estrai e ispeziona manualmente".into(),
                 summary: "Nessun APK, Gradle, Flutter o index.html rilevato nello ZIP.".into(),
             };
@@ -491,16 +615,29 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
         }
     }
 
+    let detected_package = detect_package_from_project_dir(p)
+        .or_else(|| apks_found.first().and_then(|a| detect_package_from_apk(Path::new(a))));
+
     if !apks_found.is_empty() && !p.join("pubspec.yaml").exists() && !p.join("gradlew").exists() {
+        let is_split = looks_like_split_apks(&apks_found);
         return DeployTargetInspection {
             path: raw_path.into(),
             exists: true,
-            target_type: "zip_with_apks".into(),
+            target_type: if is_split { "split_apks".into() } else { "zip_with_apks".into() },
             name,
             size_bytes: 0,
-            summary: format!("Cartella con {} file APK pronti.", apks_found.len()),
+            detected_package,
+            summary: if apks_found.len() == 1 {
+                "Cartella con 1 file APK pronto.".into()
+            } else {
+                format!("Cartella con {} file APK pronti.", apks_found.len())
+            },
             apks_found,
-            recommended_action: "Installa APK selezionato via adb install".into(),
+            recommended_action: if is_split {
+                "Installa split APK via adb install-multiple".into()
+            } else {
+                "Installa APK selezionato via adb install".into()
+            },
         };
     }
 
@@ -511,6 +648,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             target_type: "flutter".into(),
             name,
             size_bytes: 0,
+            detected_package,
             summary: if apks_found.is_empty() {
                 "Progetto Flutter rilevato (build debug necessaria).".into()
             } else {
@@ -532,6 +670,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             target_type: "gradle_android".into(),
             name,
             size_bytes: 0,
+            detected_package,
             summary: if apks_found.is_empty() {
                 "Progetto Android Gradle rilevato.".into()
             } else {
@@ -549,9 +688,10 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             target_type: "web_static".into(),
             name,
             size_bytes: 0,
-            summary: "App web statica rilevata (può essere testata sul telefono via USB reverse).".into(),
+            detected_package: None,
+            summary: "App web statica rilevata — DevBoard avvierà un server locale + adb reverse + apertura sul telefono.".into(),
             apks_found,
-            recommended_action: "Avvia preview locale + adb reverse + apri browser Android".into(),
+            recommended_action: "Avvia preview live USB e apri browser Android".into(),
         };
     }
 
@@ -562,6 +702,7 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
             target_type: "web_project".into(),
             name,
             size_bytes: 0,
+            detected_package: None,
             summary: "Progetto web Node/JS rilevato (usa USB Port Bridge per testarlo sul telefono).".into(),
             apks_found,
             recommended_action: "Inoltra la porta dev via adb reverse e apri sul telefono".into(),
@@ -574,9 +715,10 @@ pub fn inspect_deploy_target(raw_path: &str) -> DeployTargetInspection {
         target_type: "unknown".into(),
         name,
         size_bytes: 0,
+        detected_package: None,
         apks_found,
         recommended_action: "Nessun artefatto Android automatico rilevato".into(),
-        summary: "Seleziona un file .apk, un archivio .zip o una cartella progetto Android/Flutter/Web.".into(),
+        summary: "Seleziona un file .apk, un archivio .zip/.apks o una cartella progetto Android/Flutter/Web.".into(),
     }
 }
 
@@ -617,6 +759,225 @@ fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cleanup_old_staging(data_dir: &Path) {
+    let staging = data_dir.join("deploy-staging");
+    let Ok(read) = std::fs::read_dir(&staging) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in read.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
+/// Runs a subprocess while streaming stdout & stderr live into RunnerManager, supporting cancellation.
+async fn run_streaming_step(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    runner: &RunnerManager,
+    task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
+) -> Result<(bool, String), String> {
+    let mut cmd = tokio_command_no_window(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Impossibile avviare '{program}': {e}"))?;
+    let pid = child.id();
+    runner.set_task_pid(task_id, pid);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+    let r_out = runner.clone();
+    let tid_out = task_id.to_string();
+    let cap_out = captured.clone();
+    let h_out = tokio::spawn(async move {
+        if let Some(s) = stdout {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                cap_out.lock().unwrap_or_else(|e| e.into_inner()).push_str(&l);
+                cap_out.lock().unwrap_or_else(|e| e.into_inner()).push('\n');
+                r_out.append_line(&tid_out, "stdout", l);
+            }
+        }
+    });
+
+    let r_err = runner.clone();
+    let tid_err = task_id.to_string();
+    let cap_err = captured.clone();
+    let h_err = tokio::spawn(async move {
+        if let Some(s) = stderr {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                cap_err.lock().unwrap_or_else(|e| e.into_inner()).push_str(&l);
+                cap_err.lock().unwrap_or_else(|e| e.into_inner()).push('\n');
+                r_err.append_line(&tid_err, "stderr", l);
+            }
+        }
+    });
+
+    tokio::select! {
+        res = child.wait() => {
+            let _ = tokio::time::timeout(Duration::from_millis(600), h_out).await;
+            let _ = tokio::time::timeout(Duration::from_millis(600), h_err).await;
+            runner.set_task_pid(task_id, None);
+            let status = res.map_err(|e| format!("Errore processo: {e}"))?;
+            let text = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok((status.success(), text))
+        }
+        _ = &mut *kill_rx => {
+            if let Some(cpid) = pid {
+                kill_tree(cpid);
+            }
+            let _ = child.kill().await;
+            runner.set_task_pid(task_id, None);
+            Err("Deploy annullato dall'utente.".into())
+        }
+    }
+}
+
+/// Embedded lightweight static HTTP file server for testing web projects on Android via USB adb reverse.
+async fn serve_static_web_on_device(
+    adb: &Path,
+    serial: &str,
+    web_root: &Path,
+    runner: &RunnerManager,
+    task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let serve_dir = if web_root.join("dist/index.html").exists() && !web_root.join("index.html").exists() {
+        web_root.join("dist")
+    } else {
+        web_root.to_path_buf()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Impossibile aprire porta locale per preview web: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+
+    runner.append_line(
+        task_id,
+        "system",
+        format!("Server statico avviato su http://127.0.0.1:{port} ({})", serve_dir.display()),
+    );
+
+    let rev_out = tokio_command_no_window(&adb.to_string_lossy())
+        .args(["-s", serial, "reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
+        .output()
+        .await
+        .map_err(|e| format!("adb reverse fallito: {e}"))?;
+    if !rev_out.status.success() {
+        return Err(format!(
+            "adb reverse fallito: {}",
+            String::from_utf8_lossy(&rev_out.stderr).trim()
+        ));
+    }
+
+    let url = format!("http://localhost:{port}");
+    runner.append_line(task_id, "system", format!("USB Bridge attivo: telefono:{port} → PC:{port}"));
+    let _ = tokio_command_no_window(&adb.to_string_lossy())
+        .args(["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", &url])
+        .output()
+        .await;
+    runner.append_line(
+        task_id,
+        "system",
+        format!("Aperto {url} sul browser Android! Premi Stop nella Console quando hai finito di testare."),
+    );
+
+    let canonical_root = std::fs::canonicalize(&serve_dir).unwrap_or(serve_dir);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                if let Ok((mut socket, _)) = accepted {
+                    let root = canonical_root.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = socket.read(&mut buf).await {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let raw_path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let clean_path = raw_path.split('?').next().unwrap_or("/").trim_start_matches('/');
+                            let rel = if clean_path.is_empty() { "index.html" } else { clean_path };
+                            let safe_rel: PathBuf = Path::new(rel)
+                                .components()
+                                .filter(|c| matches!(c, Component::Normal(_)))
+                                .collect();
+                            let mut target = root.join(safe_rel);
+                            if target.is_dir() {
+                                target = target.join("index.html");
+                            }
+                            if let Ok(bytes) = tokio::fs::read(&target).await {
+                                let mime = guess_mime(&target);
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = socket.write_all(header.as_bytes()).await;
+                                let _ = socket.write_all(&bytes).await;
+                            } else {
+                                let body = b"404 Not Found";
+                                let header = format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = socket.write_all(header.as_bytes()).await;
+                                let _ = socket.write_all(body).await;
+                            }
+                        }
+                    });
+                }
+            }
+            _ = &mut *kill_rx => {
+                let _ = tokio_command_no_window(&adb.to_string_lossy())
+                    .args(["-s", serial, "reverse", "--remove", &format!("tcp:{port}")])
+                    .output()
+                    .await;
+                runner.append_line(task_id, "system", format!("Preview server fermato e regola tcp:{port} rimossa."));
+                return Ok(format!("Sessione preview web su {url} terminata."));
+            }
+        }
+    }
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
 pub fn deploy_target(
     storage: &Storage,
     runner: &RunnerManager,
@@ -631,8 +992,13 @@ pub fn deploy_target(
         return Err(format!("Target does not exist: {target_path}"));
     }
 
-    let task_id = runner.create_synthetic_task(
-        &format!("Deploy → {serial}"),
+    let device_model = {
+        let m = adb_shell_quick(&adb, &serial, "getprop ro.product.model");
+        if m.is_empty() { serial.clone() } else { m }
+    };
+
+    let (task_id, mut kill_rx) = runner.create_cancellable_task(
+        &format!("Deploy → {device_model}"),
         &format!("deploy {}", inspection.name),
         &target_path,
     );
@@ -643,11 +1009,12 @@ pub fn deploy_target(
     let tid = task_id.clone();
 
     tokio::spawn(async move {
+        cleanup_old_staging(&data_dir);
         let start = Instant::now();
         runner_bg.append_line(
             &tid,
             "system",
-            format!("=== DevBoard Deploy → {} ===", serial),
+            format!("=== DevBoard Deploy → {} ({}) ===", device_model, serial),
         );
         runner_bg.append_line(
             &tid,
@@ -664,6 +1031,7 @@ pub fn deploy_target(
             &data_dir,
             &runner_bg,
             &tid,
+            &mut kill_rx,
         )
         .await;
 
@@ -680,10 +1048,10 @@ pub fn deploy_target(
                     DeployHistoryEntry {
                         id: Uuid::new_v4().to_string(),
                         serial: serial.clone(),
-                        device_model: serial,
+                        device_model,
                         target_path,
                         target_type: inspection.target_type,
-                        package_name: options.package_to_launch,
+                        package_name: options.package_to_launch.or(inspection.detected_package),
                         status: "success".into(),
                         duration_ms,
                         message: msg,
@@ -692,17 +1060,18 @@ pub fn deploy_target(
                 );
             }
             Err(err) => {
+                let status = if err.contains("annullato") { "stopped" } else { "failed" };
                 runner_bg.append_line(&tid, "stderr", format!("[ERROR] {err}"));
-                runner_bg.finish_task(&tid, "failed", Some(1));
+                runner_bg.finish_task(&tid, status, Some(1));
                 hist.insert(
                     0,
                     DeployHistoryEntry {
                         id: Uuid::new_v4().to_string(),
                         serial: serial.clone(),
-                        device_model: serial,
+                        device_model,
                         target_path,
                         target_type: inspection.target_type,
-                        package_name: options.package_to_launch,
+                        package_name: options.package_to_launch.or(inspection.detected_package),
                         status: "failed".into(),
                         duration_ms,
                         message: err,
@@ -728,51 +1097,48 @@ async fn execute_deploy_flow(
     data_dir: &Path,
     runner: &RunnerManager,
     task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
     let p = Path::new(target_path);
 
     // 1. Direct APK
     if inspection.target_type == "apk" {
-        return install_apk_with_adb(adb, serial, p, options, runner, task_id).await;
+        return install_apk_with_adb(adb, serial, p, options, runner, task_id, kill_rx).await;
     }
 
-    // 2. Determine working directory (extract if zip)
-    let work_dir = if p.is_file() && target_path.to_lowercase().ends_with(".zip") {
+    // 2. Determine working directory (extract if zip/apks/xapk)
+    let lower_path = target_path.to_lowercase();
+    let is_archive = p.is_file()
+        && (lower_path.ends_with(".zip") || lower_path.ends_with(".apks") || lower_path.ends_with(".xapk"));
+    let (extract_root, work_dir) = if is_archive {
         let extract_dir = data_dir
             .join("deploy-staging")
             .join(format!("job-{}", Uuid::new_v4()));
         runner.append_line(
             task_id,
             "system",
-            format!("Estrazione ZIP in {}...", extract_dir.display()),
+            format!("Estrazione archivio in {}...", extract_dir.display()),
         );
         extract_zip_safe(p, &extract_dir)?;
-        // Handle single top-level directory inside zip
         let children: Vec<_> = std::fs::read_dir(&extract_dir)
             .map(|r| r.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
-        if children.len() == 1 && children[0].is_dir() {
+        let inner = if children.len() == 1 && children[0].is_dir() {
             children[0].clone()
         } else {
-            extract_dir
-        }
+            extract_dir.clone()
+        };
+        (Some(extract_dir), inner)
     } else {
-        p.to_path_buf()
+        (None, p.to_path_buf())
     };
 
-    // 3. Find APK if already selected or present
-    if let Some(sel) = &options.selected_apk {
-        let sel_path = Path::new(sel);
-        let resolved = if sel_path.is_absolute() && sel_path.is_file() {
-            sel_path.to_path_buf()
-        } else {
-            work_dir.join(sel_path)
-        };
-        if resolved.is_file() {
-            return install_apk_with_adb(adb, serial, &resolved, options, runner, task_id).await;
-        }
+    // 2b. Static Web Live USB Preview
+    if inspection.target_type == "web_static" {
+        return serve_static_web_on_device(adb, serial, &work_dir, runner, task_id, kill_rx).await;
     }
 
+    // 3. Collect extracted / existing APKs
     let mut found_apks = Vec::new();
     for entry in WalkDir::new(&work_dir).max_depth(6).into_iter().filter_map(|e| e.ok()) {
         let ep = entry.path();
@@ -785,30 +1151,40 @@ async fn execute_deploy_flow(
         }
     }
 
-    if !found_apks.is_empty() && !options.build_if_needed {
-        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id).await;
+    // 3a. Split APK bundle (install-multiple)
+    if inspection.target_type == "split_apks" && found_apks.len() >= 2 {
+        return install_multiple_apks_with_adb(adb, serial, &found_apks, options, runner, task_id, kill_rx).await;
     }
 
-    if !found_apks.is_empty() && inspection.target_type == "zip_with_apks" {
-        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id).await;
+    // 3b. Explicitly selected APK (checking both extract_root and work_dir to avoid single-folder double path bug)
+    if let Some(sel) = &options.selected_apk {
+        let sel_path = Path::new(sel);
+        let candidates = [
+            if sel_path.is_absolute() { Some(sel_path.to_path_buf()) } else { None },
+            extract_root.as_ref().map(|er| er.join(sel_path)),
+            Some(work_dir.join(sel_path)),
+        ];
+        if let Some(resolved) = candidates.into_iter().flatten().find(|c| c.is_file()) {
+            return install_apk_with_adb(adb, serial, &resolved, options, runner, task_id, kill_rx).await;
+        }
     }
 
-    // 4. Build Flutter or Gradle project if needed
+    if !found_apks.is_empty() && (!options.build_if_needed || inspection.target_type == "zip_with_apks") {
+        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id, kill_rx).await;
+    }
+
+    // 4. Build Flutter or Gradle project if needed (streaming live!)
     if inspection.target_type == "flutter" || work_dir.join("pubspec.yaml").exists() {
-        runner.append_line(task_id, "system", "Esecuzione: flutter build apk --debug ...".to_string());
-        let out = tokio_command_no_window(if cfg!(target_os = "windows") { "flutter.bat" } else { "flutter" })
-            .args(["build", "apk", "--debug"])
-            .current_dir(&work_dir)
-            .output()
-            .await
-            .map_err(|e| format!("Impossibile avviare flutter build: {e}"))?;
-        log_output(runner, task_id, &out.stdout, &out.stderr);
-        if !out.status.success() {
+        let flutter_bin = if cfg!(target_os = "windows") { "flutter.bat" } else { "flutter" };
+        runner.append_line(task_id, "system", "$ flutter build apk --debug".to_string());
+        let args = vec!["build".into(), "apk".into(), "--debug".into()];
+        let (ok, _) = run_streaming_step(flutter_bin, &args, Some(&work_dir), runner, task_id, kill_rx).await?;
+        if !ok {
             return Err("Build Flutter fallita.".into());
         }
         let apk = work_dir.join("build/app/outputs/flutter-apk/app-debug.apk");
         if apk.is_file() {
-            return install_apk_with_adb(adb, serial, &apk, options, runner, task_id).await;
+            return install_apk_with_adb(adb, serial, &apk, options, runner, task_id, kill_rx).await;
         }
     }
 
@@ -822,21 +1198,24 @@ async fn execute_deploy_flow(
             work_dir.join("gradlew")
         };
         if gradlew.exists() {
-            runner.append_line(task_id, "system", "Esecuzione: gradlew assembleDebug ...".to_string());
-            let out = tokio_command_no_window(&gradlew.to_string_lossy())
-                .arg("assembleDebug")
-                .current_dir(&work_dir)
-                .output()
-                .await
-                .map_err(|e| format!("Impossibile avviare Gradle: {e}"))?;
-            log_output(runner, task_id, &out.stdout, &out.stderr);
-            if !out.status.success() {
+            runner.append_line(task_id, "system", "$ gradlew assembleDebug".to_string());
+            let args = vec!["assembleDebug".into()];
+            let (ok, _) = run_streaming_step(
+                &gradlew.to_string_lossy(),
+                &args,
+                Some(&work_dir),
+                runner,
+                task_id,
+                kill_rx,
+            )
+            .await?;
+            if !ok {
                 return Err("Build Gradle fallita.".into());
             }
             for entry in WalkDir::new(&work_dir).max_depth(8).into_iter().filter_map(|e| e.ok()) {
                 let ep = entry.path();
                 if ep.is_file() && ep.to_string_lossy().ends_with(".apk") {
-                    return install_apk_with_adb(adb, serial, ep, options, runner, task_id).await;
+                    return install_apk_with_adb(adb, serial, ep, options, runner, task_id, kill_rx).await;
                 }
             }
             return Err("Build completata ma nessun APK trovato in output.".into());
@@ -844,22 +1223,29 @@ async fn execute_deploy_flow(
     }
 
     if !found_apks.is_empty() {
-        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id).await;
-    }
-
-    if inspection.target_type == "web_static" {
-        return Err("Progetto web statico rilevato: avvia il server locale nella tab USB Port Bridge e apri l'URL sul dispositivo.".into());
+        return install_apk_with_adb(adb, serial, &found_apks[0], options, runner, task_id, kill_rx).await;
     }
 
     Err("Nessun file APK o progetto Android compilabile trovato nel target.".into())
 }
 
-fn log_output(runner: &RunnerManager, task_id: &str, stdout: &[u8], stderr: &[u8]) {
-    for line in String::from_utf8_lossy(stdout).lines() {
-        runner.append_line(task_id, "stdout", line.into());
-    }
-    for line in String::from_utf8_lossy(stderr).lines() {
-        runner.append_line(task_id, "stderr", line.into());
+async fn maybe_launch_package(adb: &Path, serial: &str, pkg: Option<&str>, runner: &RunnerManager, task_id: &str) {
+    if let Some(p) = pkg.filter(|s| !s.trim().is_empty()) {
+        runner.append_line(task_id, "system", format!("Avvio app {p}..."));
+        let _ = tokio_command_no_window(&adb.to_string_lossy())
+            .args([
+                "-s",
+                serial,
+                "shell",
+                "monkey",
+                "-p",
+                p,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ])
+            .output()
+            .await;
     }
 }
 
@@ -870,6 +1256,7 @@ async fn install_apk_with_adb(
     options: &DeployOptions,
     runner: &RunnerManager,
     task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
     let mut args = vec!["-s".to_string(), serial.to_string(), "install".to_string()];
     if options.reinstall {
@@ -884,45 +1271,58 @@ async fn install_apk_with_adb(
     args.push(apk.to_string_lossy().to_string());
 
     runner.append_line(task_id, "system", format!("$ adb {}", args.join(" ")));
-    let out = tokio_command_no_window(&adb.to_string_lossy())
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to invoke adb install: {e}"))?;
+    let (ok, combined) =
+        run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx).await?;
 
-    log_output(runner, task_id, &out.stdout, &out.stderr);
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if !out.status.success() || !combined.contains("Success") {
+    if !ok || !combined.contains("Success") {
         return Err(format!("Installazione APK fallita: {}", combined.trim()));
     }
 
-    if let Some(pkg) = options.package_to_launch.as_deref().filter(|s| !s.trim().is_empty()) {
-        runner.append_line(task_id, "system", format!("Avvio app {pkg}..."));
-        let _ = tokio_command_no_window(&adb.to_string_lossy())
-            .args([
-                "-s",
-                serial,
-                "shell",
-                "monkey",
-                "-p",
-                pkg,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            ])
-            .output()
-            .await;
-    }
+    let pkg = options
+        .package_to_launch
+        .clone()
+        .or_else(|| detect_package_from_apk(apk));
+    maybe_launch_package(adb, serial, pkg.as_deref(), runner, task_id).await;
 
     Ok(format!(
         "Installato {} su {}",
         apk.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk"),
         serial
     ))
+}
+
+async fn install_multiple_apks_with_adb(
+    adb: &Path,
+    serial: &str,
+    apks: &[PathBuf],
+    options: &DeployOptions,
+    runner: &RunnerManager,
+    task_id: &str,
+    kill_rx: &mut oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let mut args = vec!["-s".to_string(), serial.to_string(), "install-multiple".to_string()];
+    if options.reinstall {
+        args.push("-r".into());
+    }
+    if options.allow_downgrade {
+        args.push("-d".into());
+    }
+    if options.grant_permissions {
+        args.push("-g".into());
+    }
+    for apk in apks {
+        args.push(apk.to_string_lossy().to_string());
+    }
+
+    runner.append_line(task_id, "system", format!("$ adb install-multiple ({} APK)", apks.len()));
+    let (ok, combined) =
+        run_streaming_step(&adb.to_string_lossy(), &args, None, runner, task_id, kill_rx).await?;
+    if !ok || !combined.contains("Success") {
+        return Err(format!("Installazione Split-APK fallita: {}", combined.trim()));
+    }
+
+    maybe_launch_package(adb, serial, options.package_to_launch.as_deref(), runner, task_id).await;
+    Ok(format!("Installati {} split APK su {serial}", apks.len()))
 }
 
 pub fn list_reverse_ports(custom_adb: &str, serial: &str) -> Result<Vec<ReversePortRule>, String> {
@@ -1145,10 +1545,11 @@ pub fn take_screenshot(
 
 pub fn open_url_on_device(custom_adb: &str, serial: &str, url: &str) -> Result<String, String> {
     let adb = require_adb(custom_adb)?;
+    let safe_url = format!("'{}'", url.replace('\'', "'\\''"));
     let out = command_no_window(&adb.to_string_lossy())
         .args([
             "-s", serial, "shell", "am", "start", "-a",
-            "android.intent.action.VIEW", "-d", url,
+            "android.intent.action.VIEW", "-d", &safe_url,
         ])
         .output()
         .map_err(|e| format!("Failed to open URL on device: {e}"))?;
@@ -1159,9 +1560,26 @@ pub fn open_url_on_device(custom_adb: &str, serial: &str, url: &str) -> Result<S
     }
 }
 
+/// Safely escapes text for Android `input text` via adb shell without allowing shell injection.
+pub(crate) fn escape_adb_input_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            ' ' => out.push_str("%s"),
+            '\\' | '"' | '\'' | '&' | ';' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '?' | '*' | '~' | '!' | '#' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn input_text_on_device(custom_adb: &str, serial: &str, text: &str) -> Result<String, String> {
     let adb = require_adb(custom_adb)?;
-    let escaped = text.replace(' ', "%s");
+    let escaped = escape_adb_input_text(text);
     let out = command_no_window(&adb.to_string_lossy())
         .args(["-s", serial, "shell", "input", "text", &escaped])
         .output()
@@ -1170,6 +1588,67 @@ pub fn input_text_on_device(custom_adb: &str, serial: &str, text: &str) -> Resul
         Ok("Testo inviato al dispositivo.".into())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn send_keyevent(custom_adb: &str, serial: &str, keycode: &str) -> Result<String, String> {
+    const ALLOWED: &[&str] = &[
+        "KEYCODE_HOME",
+        "KEYCODE_BACK",
+        "KEYCODE_APP_SWITCH",
+        "KEYCODE_POWER",
+        "KEYCODE_WAKEUP",
+        "KEYCODE_SLEEP",
+        "KEYCODE_VOLUME_UP",
+        "KEYCODE_VOLUME_DOWN",
+        "KEYCODE_ENTER",
+    ];
+    if !ALLOWED.contains(&keycode) {
+        return Err(format!("Keycode non consentito: {keycode}"));
+    }
+    let adb = require_adb(custom_adb)?;
+    let out = command_no_window(&adb.to_string_lossy())
+        .args(["-s", serial, "shell", "input", "keyevent", keycode])
+        .output()
+        .map_err(|e| format!("Failed to send keyevent: {e}"))?;
+    if out.status.success() {
+        Ok(format!("Inviato {keycode}"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn push_file_to_device(
+    custom_adb: &str,
+    serial: &str,
+    local_path: &str,
+    remote_dir: &str,
+) -> Result<String, String> {
+    let adb = require_adb(custom_adb)?;
+    let p = Path::new(local_path.trim());
+    if !p.exists() {
+        return Err(format!("File locale non trovato: {local_path}"));
+    }
+    let dest = if remote_dir.trim().is_empty() {
+        "/sdcard/Download/"
+    } else {
+        remote_dir.trim()
+    };
+    let out = command_no_window(&adb.to_string_lossy())
+        .args(["-s", serial, "push", &p.to_string_lossy(), dest])
+        .output()
+        .map_err(|e| format!("adb push fallito: {e}"))?;
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(if msg.is_empty() { format!("File inviato in {dest}") } else { msg })
+    } else {
+        Err(msg)
     }
 }
 
@@ -1273,5 +1752,38 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[1].device_port, 8080);
         assert_eq!(rules[1].host_port, 47890);
+    }
+
+    #[test]
+    fn escapes_adb_input_text_safely() {
+        assert_eq!(
+            escape_adb_input_text("https://a.it?x=1&y=2;rm -rf"),
+            r"https://a.it\?x=1\&y=2\;rm%s-rf"
+        );
+    }
+
+    #[test]
+    fn inspects_web_static_and_gradle_package() {
+        let base = std::env::temp_dir().join(format!("devboard-dev-test-{}", Uuid::new_v4()));
+        let web_dir = base.join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<h1>ok</h1>").unwrap();
+        let web_res = inspect_deploy_target(&web_dir.to_string_lossy());
+        assert_eq!(web_res.target_type, "web_static");
+        assert!(web_res.exists);
+
+        let gradle_dir = base.join("android-app");
+        std::fs::create_dir_all(gradle_dir.join("app")).unwrap();
+        std::fs::write(gradle_dir.join("settings.gradle.kts"), "rootProject.name = \"demo\"").unwrap();
+        std::fs::write(
+            gradle_dir.join("app/build.gradle.kts"),
+            "android { defaultConfig { applicationId = \"dev.devboard.demo\" } }",
+        )
+        .unwrap();
+        let gradle_res = inspect_deploy_target(&gradle_dir.to_string_lossy());
+        assert_eq!(gradle_res.target_type, "gradle_android");
+        assert_eq!(gradle_res.detected_package.as_deref(), Some("dev.devboard.demo"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

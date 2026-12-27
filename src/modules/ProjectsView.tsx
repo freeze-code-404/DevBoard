@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Search,
   FolderPlus,
@@ -16,17 +16,25 @@ import {
   Link as LinkIcon,
   Save,
   Smartphone,
+  ChevronDown,
+  ChevronRight,
+  GitCommitHorizontal,
+  Download,
+  Archive,
+  Copy,
 } from "lucide-react";
-import type { ProjectInfo, ProjectMeta, RunPreset } from "../lib/types";
-import { backend, formatRelativeTime } from "../lib/backend";
+import type { GitDetails, ProjectInfo, ProjectMeta, RunPreset } from "../lib/types";
+import { backend, copyText, formatRelativeTime } from "../lib/backend";
 
 interface ProjectsViewProps {
   projects: ProjectInfo[];
+  manualProjects: string[];
   selectedPath: string | null;
   onSelectPath: (path: string) => void;
   onRefresh: () => void;
   onAddRoot: () => void;
   onAddProjectFolder: () => void;
+  onRemoveManualProject: (path: string) => void;
   onRunTask: (label: string, command: string, cwd: string) => void;
   onOpenEnv: (projectPath: string) => void;
   onDeployFolder: (projectPath: string) => void;
@@ -35,11 +43,13 @@ interface ProjectsViewProps {
 
 export const ProjectsView: React.FC<ProjectsViewProps> = ({
   projects,
+  manualProjects,
   selectedPath,
   onSelectPath,
   onRefresh,
   onAddRoot,
   onAddProjectFolder,
+  onRemoveManualProject,
   onRunTask,
   onOpenEnv,
   onDeployFolder,
@@ -52,6 +62,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [newPresetCmd, setNewPresetCmd] = useState("");
   const [newBmLabel, setNewBmLabel] = useState("");
   const [newBmUrl, setNewBmUrl] = useState("");
+
+  // Live Git Inspector state
+  const [gitOpen, setGitOpen] = useState(false);
+  const [gitDetails, setGitDetails] = useState<GitDetails | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const [gitBusyAction, setGitBusyAction] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -69,6 +85,46 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
 
   const active =
     projects.find((p) => p.path === selectedPath) ?? filtered[0] ?? projects[0] ?? null;
+
+  const isManualActive = active ? manualProjects.includes(active.path) : false;
+
+  const loadGitDetails = async (path: string) => {
+    setGitLoading(true);
+    try {
+      const details = await backend.getGitDetails(path);
+      setGitDetails(details);
+    } catch (e) {
+      setGitDetails(null);
+      onToast("error", String(e));
+    } finally {
+      setGitLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setGitDetails(null);
+    if (gitOpen && active?.git.is_repo) {
+      loadGitDetails(active.path);
+    }
+  }, [active?.path, gitOpen]);
+
+  const handleGitAction = async (
+    action: "fetch" | "pull" | "stash" | "stash_pop" | "checkout",
+    arg?: string
+  ) => {
+    if (!active) return;
+    setGitBusyAction(action);
+    try {
+      const msg = await backend.gitQuickAction(active.path, action, arg);
+      onToast("success", msg.split("\n")[0] || `git ${action} completato.`);
+      onRefresh();
+      await loadGitDetails(active.path);
+    } catch (e) {
+      onToast("error", String(e));
+    } finally {
+      setGitBusyAction(null);
+    }
+  };
 
   const saveMeta = async (p: ProjectInfo, patch: Partial<ProjectMeta>) => {
     const meta: ProjectMeta = {
@@ -138,6 +194,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     setNewBmUrl("");
     onToast("success", "Bookmark salvato.");
   };
+
+  const currentNoteVal = active ? noteDraft[active.path] ?? active.note : "";
+  const noteUnsaved = active ? noteDraft[active.path] !== undefined && noteDraft[active.path] !== active.note : false;
 
   return (
     <div className="split-view wide-left">
@@ -283,45 +342,203 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <KeyRound size={12} /> .env
                   </button>
                 )}
-                {(active.stacks.includes("Android") || active.stacks.includes("Flutter")) && (
+                {(active.stacks.includes("Android") ||
+                  active.stacks.includes("Flutter") ||
+                  active.stacks.includes("Node.js")) && (
                   <button type="button" className="btn btn-sm" onClick={() => onDeployFolder(active.path)}>
                     <Smartphone size={12} /> Deploy USB
+                  </button>
+                )}
+                {isManualActive && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon sm"
+                    title="Rimuovi progetto aggiunto manualmente"
+                    onClick={() => onRemoveManualProject(active.path)}
+                  >
+                    <Trash2 size={12} />
                   </button>
                 )}
               </div>
             </div>
 
             <div className="detail-scroll col" style={{ gap: 16 }}>
-              {/* Git Status Strip */}
+              {/* Git Status Strip + Expandable Live Git Inspector */}
               {active.git.is_repo && (
-                <div className="git-strip">
-                  <span className="row" style={{ gap: 5, fontWeight: 600 }}>
-                    <GitBranch size={13} style={{ color: "var(--accent)" }} />
-                    <span className="mono">{active.git.branch || "detached"}</span>
-                  </span>
-                  {active.git.dirty_count + active.git.untracked_count === 0 ? (
-                    <span className="badge badge-success">Clean</span>
-                  ) : (
-                    <>
-                      {active.git.dirty_count > 0 && (
-                        <span className="badge badge-warning">{active.git.dirty_count} modificati</span>
-                      )}
-                      {active.git.untracked_count > 0 && (
-                        <span className="badge badge-info">{active.git.untracked_count} untracked</span>
-                      )}
-                    </>
-                  )}
-                  {active.git.ahead > 0 && <span className="badge badge-accent">↑ {active.git.ahead}</span>}
-                  {active.git.behind > 0 && <span className="badge badge-warning">↓ {active.git.behind}</span>}
-                  {active.git.stash_count > 0 && <span className="badge">{active.git.stash_count} stash</span>}
-                  {active.git.last_commit_hash && (
-                    <span className="truncate" style={{ color: "var(--text-secondary)", marginLeft: "auto", fontSize: 11.5 }}>
-                      <span className="mono" style={{ color: "var(--text-muted)" }}>{active.git.last_commit_hash}</span>{" "}
-                      {active.git.last_commit_msg}{" "}
-                      <span style={{ color: "var(--text-muted)" }}>
-                        · {formatRelativeTime(active.git.last_commit_time)}
+                <div className="panel-tight">
+                  <div className="git-strip" style={{ border: "none", borderRadius: 0 }}>
+                    <button
+                      id="toggle-git-inspector"
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: "0 4px", height: 22 }}
+                      onClick={() => setGitOpen((o) => !o)}
+                      title="Apri/Chiudi Git Inspector"
+                    >
+                      {gitOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <GitBranch size={13} style={{ color: "var(--accent)" }} />
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        {active.git.branch || "detached"}
                       </span>
-                    </span>
+                    </button>
+
+                    {active.git.dirty_count + active.git.untracked_count === 0 ? (
+                      <span className="badge badge-success">Clean</span>
+                    ) : (
+                      <>
+                        {active.git.dirty_count > 0 && (
+                          <span className="badge badge-warning">{active.git.dirty_count} modificati</span>
+                        )}
+                        {active.git.untracked_count > 0 && (
+                          <span className="badge badge-info">{active.git.untracked_count} untracked</span>
+                        )}
+                      </>
+                    )}
+                    {active.git.ahead > 0 && <span className="badge badge-accent">↑ {active.git.ahead}</span>}
+                    {active.git.behind > 0 && <span className="badge badge-warning">↓ {active.git.behind}</span>}
+                    {active.git.stash_count > 0 && <span className="badge">{active.git.stash_count} stash</span>}
+
+                    {active.git.last_commit_hash && (
+                      <span className="truncate" style={{ color: "var(--text-secondary)", marginLeft: "auto", fontSize: 11.5 }}>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>{active.git.last_commit_hash}</span>{" "}
+                        {active.git.last_commit_msg}{" "}
+                        <span style={{ color: "var(--text-muted)" }}>
+                          · {formatRelativeTime(active.git.last_commit_time)}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  {gitOpen && (
+                    <div className="git-inspector-body">
+                      <div className="row-wrap" style={{ justifyContent: "space-between", paddingBottom: 10, borderBottom: "1px solid var(--border-subtle)" }}>
+                        <div className="row-wrap">
+                          <select
+                            className="select select-sm mono"
+                            disabled={gitLoading || !!gitBusyAction || !gitDetails?.branches.length}
+                            value={gitDetails?.branch ?? active.git.branch}
+                            onChange={(e) => handleGitAction("checkout", e.target.value)}
+                            title="Cambia branch locale"
+                          >
+                            {(gitDetails?.branches ?? [active.git.branch]).map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!!gitBusyAction}
+                            onClick={() => handleGitAction("fetch")}
+                          >
+                            <RefreshCw size={11} /> {gitBusyAction === "fetch" ? "Fetch…" : "Fetch"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!!gitBusyAction}
+                            onClick={() => handleGitAction("pull")}
+                          >
+                            <Download size={11} /> {gitBusyAction === "pull" ? "Pull…" : "Pull (ff)"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!!gitBusyAction}
+                            onClick={() => handleGitAction("stash")}
+                          >
+                            <Archive size={11} /> Stash
+                          </button>
+                          {active.git.stash_count > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={!!gitBusyAction}
+                              onClick={() => handleGitAction("stash_pop")}
+                            >
+                              Stash Pop
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              copyText(active.git.branch);
+                              onToast("success", `Branch "${active.git.branch}" copiato.`);
+                            }}
+                          >
+                            <Copy size={11} /> Branch
+                          </button>
+                        </div>
+                        {gitDetails?.remote_url && (
+                          <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--text-muted)", maxWidth: 260 }}>
+                            {gitDetails.remote_url}
+                          </span>
+                        )}
+                      </div>
+
+                      {gitLoading && !gitDetails ? (
+                        <div style={{ padding: "10px 0", fontSize: 12, color: "var(--text-muted)" }}>
+                          Lettura dettagli repository…
+                        </div>
+                      ) : gitDetails ? (
+                        <div className="grid-2" style={{ marginTop: 10, alignItems: "start" }}>
+                          <div className="col" style={{ gap: 6 }}>
+                            <span className="pane-title">
+                              File modificati ({gitDetails.changes.length})
+                            </span>
+                            {gitDetails.changes.length === 0 ? (
+                              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                                Working tree pulito — nessuna modifica locale.
+                              </div>
+                            ) : (
+                              <div className="git-list">
+                                {gitDetails.changes.map((c, idx) => (
+                                  <div key={`${c.path}-${idx}`} className="git-file-row">
+                                    <span
+                                      className={`badge mono ${
+                                        c.status.includes("?")
+                                          ? "badge-info"
+                                          : c.status.includes("D")
+                                          ? "badge-danger"
+                                          : "badge-warning"
+                                      }`}
+                                      style={{ minWidth: 26, justifyContent: "center" }}
+                                    >
+                                      {c.status}
+                                    </span>
+                                    <span className="mono truncate" style={{ fontSize: 11.5 }}>
+                                      {c.path}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="col" style={{ gap: 6 }}>
+                            <span className="pane-title">Ultimi commit</span>
+                            <div className="git-list">
+                              {gitDetails.recent_commits.map((cm) => (
+                                <div key={cm.hash} className="git-commit-row">
+                                  <GitCommitHorizontal size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                                  <span className="mono" style={{ color: "var(--accent)", fontSize: 11, flexShrink: 0 }}>
+                                    {cm.hash}
+                                  </span>
+                                  <span className="truncate" style={{ fontSize: 11.5, flex: 1 }} title={cm.message}>
+                                    {cm.message}
+                                  </span>
+                                  <span style={{ fontSize: 10.5, color: "var(--text-muted)", flexShrink: 0 }}>
+                                    {formatRelativeTime(cm.timestamp)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
                   )}
                 </div>
               )}
@@ -330,13 +547,16 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                 {/* Where I Left Off Note */}
                 <div className="panel col">
                   <div className="section-label" style={{ marginBottom: 0 }}>
-                    <span>Dove avevo lasciato</span>
+                    <span className="row" style={{ gap: 6 }}>
+                      Dove avevo lasciato
+                      {noteUnsaved && <span className="badge badge-warning">non salvato</span>}
+                    </span>
                     <button
                       id="save-project-note-btn"
                       type="button"
                       className="btn btn-sm"
                       onClick={async () => {
-                        await saveMeta(active, { note: noteDraft[active.path] ?? active.note });
+                        await saveMeta(active, { note: currentNoteVal });
                         onToast("success", "Nota progetto salvata.");
                       }}
                     >
@@ -348,10 +568,15 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     className="textarea"
                     style={{ minHeight: 110, flex: 1 }}
                     placeholder="Annota qui il prossimo step, il bug su cui eri fermo o il branch di riferimento…"
-                    value={noteDraft[active.path] ?? active.note}
+                    value={currentNoteVal}
                     onChange={(e) =>
                       setNoteDraft((prev) => ({ ...prev, [active.path]: e.target.value }))
                     }
+                    onBlur={() => {
+                      if (noteUnsaved) {
+                        saveMeta(active, { note: currentNoteVal });
+                      }
+                    }}
                   />
                 </div>
 
@@ -361,38 +586,47 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <div className="section-label" style={{ marginBottom: 0 }}>
                       <span>Link & Bookmark Rapidi</span>
                     </div>
-                  <div className="col" style={{ gap: 5 }}>
-                    {active.bookmarks.length === 0 && (
-                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                        Salva URL di staging, docs API, pannelli admin o repository.
-                      </div>
-                    )}
-                    {active.bookmarks.map((bm) => (
-                      <div key={bm.id} className="row-between" style={{ padding: "5px 8px", background: "var(--bg-input)", borderRadius: "var(--radius-xs)", border: "1px solid var(--border-subtle)" }}>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm truncate"
-                          style={{ padding: 0, height: "auto" }}
-                          onClick={() => backend.openExternalUrl(bm.url).catch((e) => onToast("error", String(e)))}
+                    <div className="col" style={{ gap: 5 }}>
+                      {active.bookmarks.length === 0 && (
+                        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                          Salva URL di staging, docs API, pannelli admin o repository.
+                        </div>
+                      )}
+                      {active.bookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          className="row-between"
+                          style={{
+                            padding: "5px 8px",
+                            background: "var(--bg-input)",
+                            borderRadius: "var(--radius-xs)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
                         >
-                          <LinkIcon size={11} />
-                          <span>{bm.label}</span>
-                          <ExternalLink size={10} style={{ opacity: 0.6 }} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-icon sm"
-                          onClick={() =>
-                            saveMeta(active, {
-                              bookmarks: active.bookmarks.filter((x) => x.id !== bm.id),
-                            })
-                          }
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm truncate"
+                            style={{ padding: 0, height: "auto" }}
+                            onClick={() => backend.openExternalUrl(bm.url).catch((e) => onToast("error", String(e)))}
+                          >
+                            <LinkIcon size={11} />
+                            <span>{bm.label}</span>
+                            <ExternalLink size={10} style={{ opacity: 0.6 }} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon sm"
+                            onClick={() =>
+                              saveMeta(active, {
+                                bookmarks: active.bookmarks.filter((x) => x.id !== bm.id),
+                              })
+                            }
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                   <div className="row" style={{ marginTop: 4 }}>
                     <input
@@ -408,6 +642,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       placeholder="https://…"
                       value={newBmUrl}
                       onChange={(e) => setNewBmUrl(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && handleAddBookmark(active)}
                     />
                     <button type="button" className="btn btn-sm" onClick={() => handleAddBookmark(active)}>
                       <Plus size={12} />
@@ -490,6 +725,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     placeholder="es. docker compose up -d"
                     value={newPresetCmd}
                     onChange={(e) => setNewPresetCmd(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && handleAddPreset(active)}
                   />
                   <button type="button" className="btn btn-sm" onClick={() => handleAddPreset(active)}>
                     <Plus size={12} /> Aggiungi

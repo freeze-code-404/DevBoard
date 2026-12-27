@@ -127,10 +127,20 @@ pub struct HttpHistoryEntry {
     pub request: SavedHttpRequest,
 }
 
+fn default_http_env_vars() -> Vec<KeyValuePair> {
+    vec![KeyValuePair {
+        key: "BASE_URL".into(),
+        value: "http://127.0.0.1:47890".into(),
+        enabled: true,
+    }]
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HttpStore {
     pub saved: Vec<SavedHttpRequest>,
     pub history: Vec<HttpHistoryEntry>,
+    #[serde(default = "default_http_env_vars")]
+    pub env_vars: Vec<KeyValuePair>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,22 +200,54 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", Uuid::new_v4().simple()));
     let data = serde_json::to_string_pretty(value).map_err(|e| format!("Serialize error: {e}"))?;
-    std::fs::write(&tmp, data).map_err(|e| format!("Write temp file error: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Rename file error: {e}"))?;
+    std::fs::write(&tmp, &data).map_err(|e| format!("Write temp file error: {e}"))?;
+
+    if let Err(first_err) = std::fs::rename(&tmp, path) {
+        // On Windows, transient antivirus/indexer locks can block atomic rename; fall back cleanly.
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if std::fs::rename(&tmp, path).is_err() {
+                let write_res = std::fs::write(path, &data);
+                let _ = std::fs::remove_file(&tmp);
+                write_res.map_err(|e| format!("Write file error after rename failed ({first_err}): {e}"))?;
+                return Ok(());
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Rename file error: {first_err}"));
+        }
+    }
     Ok(())
 }
 
 pub struct Storage {
     pub data_dir: PathBuf,
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl Storage {
     pub fn new(data_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(data_dir.join("screenshots"));
-        Self { data_dir }
+        Self {
+            data_dir,
+            write_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn save_locked<T: Serialize>(&self, filename: &str, value: &T) -> Result<(), String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        write_json(&self.data_dir.join(filename), value)
     }
 
     pub fn screenshots_dir(&self) -> PathBuf {
@@ -219,7 +261,7 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
-        write_json(&self.data_dir.join("settings.json"), s)
+        self.save_locked("settings.json", s)
     }
 
     pub fn load_projects_meta(&self) -> HashMap<String, ProjectMeta> {
@@ -227,7 +269,7 @@ impl Storage {
     }
 
     pub fn save_projects_meta(&self, meta: &HashMap<String, ProjectMeta>) -> Result<(), String> {
-        write_json(&self.data_dir.join("projects_meta.json"), meta)
+        self.save_locked("projects_meta.json", meta)
     }
 
     pub fn load_snippets(&self) -> Vec<Snippet> {
@@ -236,12 +278,12 @@ impl Storage {
             return items;
         }
         let seeded = seed_snippets();
-        let _ = write_json(&path, &seeded);
+        let _ = self.save_locked("snippets.json", &seeded);
         seeded
     }
 
     pub fn save_snippets(&self, items: &[Snippet]) -> Result<(), String> {
-        write_json(&self.data_dir.join("snippets.json"), &items)
+        self.save_locked("snippets.json", &items)
     }
 
     pub fn load_scratchpads(&self) -> Vec<ScratchpadTab> {
@@ -252,12 +294,12 @@ impl Storage {
             }
         }
         let seeded = seed_scratchpads();
-        let _ = write_json(&path, &seeded);
+        let _ = self.save_locked("scratchpads.json", &seeded);
         seeded
     }
 
     pub fn save_scratchpads(&self, tabs: &[ScratchpadTab]) -> Result<(), String> {
-        write_json(&self.data_dir.join("scratchpads.json"), &tabs)
+        self.save_locked("scratchpads.json", &tabs)
     }
 
     pub fn load_http_store(&self) -> HttpStore {
@@ -266,12 +308,12 @@ impl Storage {
             return store;
         }
         let seeded = seed_http_store();
-        let _ = write_json(&path, &seeded);
+        let _ = self.save_locked("http_store.json", &seeded);
         seeded
     }
 
     pub fn save_http_store(&self, store: &HttpStore) -> Result<(), String> {
-        write_json(&self.data_dir.join("http_store.json"), store)
+        self.save_locked("http_store.json", store)
     }
 
     pub fn load_clipboard(&self) -> Vec<ClipboardEntry> {
@@ -279,7 +321,7 @@ impl Storage {
     }
 
     pub fn save_clipboard(&self, items: &[ClipboardEntry]) -> Result<(), String> {
-        write_json(&self.data_dir.join("clipboard.json"), &items)
+        self.save_locked("clipboard.json", &items)
     }
 
     pub fn load_deploy_history(&self) -> Vec<DeployHistoryEntry> {
@@ -287,7 +329,7 @@ impl Storage {
     }
 
     pub fn save_deploy_history(&self, items: &[DeployHistoryEntry]) -> Result<(), String> {
-        write_json(&self.data_dir.join("deploy_history.json"), &items)
+        self.save_locked("deploy_history.json", &items)
     }
 
     pub fn export_backup(&self) -> DevBoardBackup {
@@ -394,6 +436,11 @@ fn seed_http_store() -> HttpStore {
             updated_at: now,
         }],
         history: vec![],
+        env_vars: vec![KeyValuePair {
+            key: "BASE_URL".into(),
+            value: "http://127.0.0.1:47890".into(),
+            enabled: true,
+        }],
     }
 }
 

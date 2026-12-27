@@ -22,6 +22,14 @@ import {
   Copy,
   CheckCircle2,
   AlertTriangle,
+  Download,
+  Home,
+  ArrowLeft,
+  Layers,
+  Power,
+  Volume2,
+  Volume1,
+  FileUp,
 } from "lucide-react";
 import type {
   AdbStatus,
@@ -102,6 +110,8 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
   const [screenshot, setScreenshot] = useState<ScreenshotResult | null>(null);
   const [textToSend, setTextToSend] = useState("");
   const [wifiAddr, setWifiAddr] = useState("");
+  const [pushLocalPath, setPushLocalPath] = useState("");
+  const [pushDestDir, setPushDestDir] = useState("/sdcard/Download/");
   const [shellCmd, setShellCmd] = useState("getprop ro.product.model");
   const [shellOut, setShellOut] = useState("");
 
@@ -130,14 +140,6 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     loadHistory();
   }, []);
 
-  useEffect(() => {
-    if (initialDeployPath) {
-      inspectPath(initialDeployPath);
-      setTab("deploy");
-      onConsumeInitialPath();
-    }
-  }, [initialDeployPath]);
-
   const inspectPath = async (p: string) => {
     setTargetPath(p);
     if (!p.trim()) {
@@ -150,24 +152,65 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
       setOptions((o) => ({
         ...o,
         selected_apk: res.apks_found[0] ?? null,
+        package_to_launch: res.detected_package ?? o.package_to_launch,
       }));
     } catch (e) {
       onToast("error", String(e));
     }
   };
 
+  // Native Tauri v2 Drag & Drop support (Windows WebView2 / macOS / Linux)
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      try {
+        const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === "over" || payload.type === "enter") {
+            setDragging(true);
+          } else if (payload.type === "leave") {
+            setDragging(false);
+          } else if (payload.type === "drop") {
+            setDragging(false);
+            const droppedPath = payload.paths?.[0];
+            if (droppedPath) {
+              setTab("deploy");
+              inspectPath(droppedPath);
+              onToast("info", `Target trascinato: ${droppedPath.split(/[\\/]/).pop()}`);
+            }
+          }
+        });
+      } catch {
+        /* ignore if webview API unavailable */
+      }
+    })();
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialDeployPath) {
+      inspectPath(initialDeployPath);
+      setTab("deploy");
+      onConsumeInitialPath();
+    }
+  }, [initialDeployPath]);
+
   const handleBrowseFile = async () => {
     if (isTauri()) {
       const picked = await backend.pickNativePath({
-        title: "Seleziona .apk o .zip",
-        extensions: ["apk", "zip"],
+        title: "Seleziona .apk, .apks, .xapk o .zip",
+        extensions: ["apk", "zip", "apks", "xapk"],
       });
       if (picked) inspectPath(picked);
     } else {
       onOpenPathPicker({
-        title: "Seleziona un file .apk o .zip",
+        title: "Seleziona un file .apk, .apks, .xapk o .zip",
         dirsOnly: false,
-        extensions: ["apk", "zip"],
+        extensions: ["apk", "zip", "apks", "xapk"],
         onSelect: (p) => inspectPath(p),
       });
     }
@@ -192,19 +235,19 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
   const handleDropFile = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
+    if (isTauri()) return; // handled natively by onDragDropEvent
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    const tauriPath = (file as unknown as { path?: string }).path;
-    if (tauriPath) {
-      inspectPath(tauriPath);
-      return;
-    }
     try {
       onToast("info", `Caricamento e analisi di ${file.name}…`);
       const res = await backend.uploadAndInspectFile(file);
       setTargetPath(res.path);
       setInspection(res);
-      setOptions((o) => ({ ...o, selected_apk: res.apks_found[0] ?? null }));
+      setOptions((o) => ({
+        ...o,
+        selected_apk: res.apks_found[0] ?? null,
+        package_to_launch: res.detected_package ?? o.package_to_launch,
+      }));
       onToast("success", `Analizzato: ${res.name}`);
     } catch (err) {
       onToast("error", String(err));
@@ -224,7 +267,9 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     try {
       const taskId = await backend.deployTarget(activeDevice.serial, targetPath, options);
       onTrackTask(taskId);
-      onToast("info", `Deploy avviato su ${activeDevice.model} (vedi Console Output).`);
+      const actionVerb =
+        inspection?.target_type === "web_static" ? "Preview Web USB avviata" : "Deploy avviato";
+      onToast("info", `${actionVerb} su ${activeDevice.model} (vedi Console Output).`);
       setTimeout(loadHistory, 2500);
     } catch (e) {
       onToast("error", String(e));
@@ -309,6 +354,46 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     }
   };
 
+  const handleKeyevent = async (keycode: string) => {
+    if (!activeDevice) return;
+    try {
+      const msg = await backend.deviceAction("keyevent", {
+        serial: activeDevice.serial,
+        value: keycode,
+      });
+      onToast("info", msg);
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handlePickPushFile = async () => {
+    if (isTauri()) {
+      const picked = await backend.pickNativePath({ title: "Scegli file da inviare al telefono" });
+      if (picked) setPushLocalPath(picked);
+    } else {
+      onOpenPathPicker({
+        title: "Scegli file da inviare via adb push",
+        dirsOnly: false,
+        onSelect: setPushLocalPath,
+      });
+    }
+  };
+
+  const handlePushFile = async () => {
+    if (!activeDevice || !pushLocalPath.trim()) return;
+    try {
+      const msg = await backend.deviceAction("push_file", {
+        serial: activeDevice.serial,
+        value: pushLocalPath.trim(),
+        dest: pushDestDir.trim() || "/sdcard/Download/",
+      });
+      onToast("success", msg);
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
   const handleRunShell = async () => {
     if (!activeDevice || !shellCmd.trim()) return;
     try {
@@ -331,6 +416,15 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
     return m ? m[1] : "D";
   };
 
+  const deployBtnLabel =
+    activeDevice?.state !== "device"
+      ? "Nessun dispositivo pronto"
+      : inspection?.target_type === "web_static"
+      ? `Avvia Preview Web USB su ${activeDevice.model}`
+      : inspection?.target_type === "split_apks"
+      ? `Installa Split APKs su ${activeDevice.model}`
+      : `Installa su ${activeDevice.model}`;
+
   return (
     <div className="split-view wide-left">
       {/* Left Connected Devices Pane */}
@@ -351,9 +445,7 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
         <div style={{ padding: "9px 12px", borderBottom: "1px solid var(--border-subtle)", fontSize: 11.5 }}>
           <div className="row-between">
             <span className="row" style={{ gap: 5, fontWeight: 600 }}>
-              <span
-                className={`status-dot ${adbStatus?.available ? "online" : "error"}`}
-              />
+              <span className={`status-dot ${adbStatus?.available ? "online" : "error"}`} />
               {adbStatus?.available ? "ADB Rilevato" : "ADB Assente"}
             </span>
             {adbStatus?.version && (
@@ -452,6 +544,7 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
               placeholder="192.168.1.50:5555"
               value={wifiAddr}
               onChange={(e) => setWifiAddr(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleConnectWifi()}
             />
             <button type="button" className="btn btn-sm" onClick={handleConnectWifi}>
               Connetti
@@ -476,7 +569,7 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                   {activeDevice.ip_address && <span className="badge mono">{activeDevice.ip_address}</span>}
                 </>
               ) : (
-                <span>Installa APK / ZIP / Progetti via USB, inoltra porte locali, leggi Logcat e controlla il telefono.</span>
+                <span>Installa APK / Split APKs / ZIP / Progetti via USB, avvia Preview Web USB, leggi Logcat e controlla il telefono.</span>
               )}
             </div>
           </div>
@@ -520,44 +613,52 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
               >
                 <Upload size={24} style={{ color: "var(--accent)" }} />
                 <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  Trascina un file <code>.apk</code> o <code>.zip</code> oppure scegli dal disco
+                  Trascina un file <code>.apk</code>, <code>.apks</code>, <code>.zip</code> o una cartella progetto
                 </div>
-                <div style={{ fontSize: 12, color: "var(--text-muted)", maxWidth: 480 }}>
-                  Supporta installazione diretta APK, estrazione sicura di archivi ZIP con APK, build automatica Gradle/Flutter da cartella progetto e rileva anche app web statiche.
+                <div style={{ fontSize: 12, color: "var(--text-muted)", maxWidth: 520 }}>
+                  Supporta APK singoli, Split APKs (<code>install-multiple</code>), archivi ZIP con APK, build Gradle/Flutter con log live e Preview 1-click su Android via USB per cartelle Web statiche.
                 </div>
                 <div className="row-wrap" style={{ justifyContent: "center", marginTop: 4 }}>
                   <button type="button" className="btn btn-primary btn-sm" onClick={handleBrowseFile}>
-                    <FileArchive size={13} /> Scegli .apk / .zip
+                    <FileArchive size={13} /> Scegli .apk / .apks / .zip
                   </button>
                   <button type="button" className="btn btn-sm" onClick={handleBrowseFolder}>
                     <FolderOpen size={13} /> Scegli Cartella Progetto
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <Upload size={13} /> Upload dal browser
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".apk,.zip"
-                    style={{ display: "none" }}
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      try {
-                        const res = await backend.uploadAndInspectFile(f);
-                        setTargetPath(res.path);
-                        setInspection(res);
-                        setOptions((o) => ({ ...o, selected_apk: res.apks_found[0] ?? null }));
-                        onToast("success", `Analizzato: ${res.name}`);
-                      } catch (err) {
-                        onToast("error", String(err));
-                      }
-                    }}
-                  />
+                  {!isTauri() && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Upload size={13} /> Upload dal browser
+                      </button>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".apk,.zip,.apks,.xapk"
+                        style={{ display: "none" }}
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          try {
+                            const res = await backend.uploadAndInspectFile(f);
+                            setTargetPath(res.path);
+                            setInspection(res);
+                            setOptions((o) => ({
+                              ...o,
+                              selected_apk: res.apks_found[0] ?? null,
+                              package_to_launch: res.detected_package ?? o.package_to_launch,
+                            }));
+                            onToast("success", `Analizzato: ${res.name}`);
+                          } catch (err) {
+                            onToast("error", String(err));
+                          }
+                        }}
+                      />
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -566,9 +667,10 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                   id="deploy-path-input"
                   className="input mono"
                   style={{ flex: 1 }}
-                  placeholder="Percorso locale .apk, .zip o cartella progetto…"
+                  placeholder="Percorso locale .apk, .apks, .zip o cartella progetto…"
                   value={targetPath}
                   onChange={(e) => setTargetPath(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && inspectPath(targetPath)}
                 />
                 <button type="button" className="btn" onClick={() => inspectPath(targetPath)}>
                   Analizza
@@ -577,8 +679,8 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
 
               {inspection && (
                 <div className="panel col">
-                  <div className="row-between">
-                    <div className="row" style={{ gap: 8 }}>
+                  <div className="row-between" style={{ flexWrap: "wrap" }}>
+                    <div className="row-wrap" style={{ gap: 8 }}>
                       <span className={`badge ${inspection.exists ? "badge-accent" : "badge-danger"}`}>
                         {inspection.target_type}
                       </span>
@@ -588,6 +690,11 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                           {formatBytes(inspection.size_bytes)}
                         </span>
                       )}
+                      {inspection.detected_package && (
+                        <span className="badge badge-success mono" title="Package ID rilevato automaticamente">
+                          {inspection.detected_package}
+                        </span>
+                      )}
                     </div>
                     <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                       {inspection.recommended_action}
@@ -595,9 +702,9 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{inspection.summary}</div>
 
-                  {inspection.apks_found.length > 0 && (
+                  {inspection.apks_found.length > 0 && inspection.target_type !== "split_apks" && (
                     <div className="col" style={{ gap: 4 }}>
-                      <span className="pane-title">APK rilevati</span>
+                      <span className="pane-title">APK rilevati ({inspection.apks_found.length})</span>
                       <select
                         className="select mono"
                         value={options.selected_apk ?? inspection.apks_found[0]}
@@ -612,51 +719,68 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                     </div>
                   )}
 
-                  <div className="row-wrap" style={{ gap: 16, paddingTop: 4 }}>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={options.reinstall}
-                        onChange={(e) => setOptions((o) => ({ ...o, reinstall: e.target.checked }))}
-                      />
-                      <span>Reinstalla (<code>-r</code>)</span>
-                    </label>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={options.grant_permissions}
-                        onChange={(e) => setOptions((o) => ({ ...o, grant_permissions: e.target.checked }))}
-                      />
-                      <span>Auto-permessi (<code>-g</code>)</span>
-                    </label>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={options.allow_downgrade}
-                        onChange={(e) => setOptions((o) => ({ ...o, allow_downgrade: e.target.checked }))}
-                      />
-                      <span>Consenti downgrade (<code>-d</code>)</span>
-                    </label>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={options.build_if_needed}
-                        onChange={(e) => setOptions((o) => ({ ...o, build_if_needed: e.target.checked }))}
-                      />
-                      <span>Compila se Gradle/Flutter</span>
-                    </label>
-                  </div>
+                  {inspection.target_type === "split_apks" && (
+                    <div className="chip-row">
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Split bundle ({inspection.apks_found.length} APK):</span>
+                      {inspection.apks_found.slice(0, 6).map((a) => (
+                        <span key={a} className="badge mono">{a.split(/[\\/]/).pop()}</span>
+                      ))}
+                    </div>
+                  )}
+
+                  {inspection.target_type !== "web_static" && (
+                    <div className="row-wrap" style={{ gap: 16, paddingTop: 4 }}>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={options.reinstall}
+                          onChange={(e) => setOptions((o) => ({ ...o, reinstall: e.target.checked }))}
+                        />
+                        <span>Reinstalla (<code>-r</code>)</span>
+                      </label>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={options.grant_permissions}
+                          onChange={(e) => setOptions((o) => ({ ...o, grant_permissions: e.target.checked }))}
+                        />
+                        <span>Auto-permessi (<code>-g</code>)</span>
+                      </label>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={options.allow_downgrade}
+                          onChange={(e) => setOptions((o) => ({ ...o, allow_downgrade: e.target.checked }))}
+                        />
+                        <span>Consenti downgrade (<code>-d</code>)</span>
+                      </label>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={options.build_if_needed}
+                          onChange={(e) => setOptions((o) => ({ ...o, build_if_needed: e.target.checked }))}
+                        />
+                        <span>Compila se Gradle/Flutter</span>
+                      </label>
+                    </div>
+                  )}
 
                   <div className="row" style={{ gap: 8 }}>
-                    <input
-                      className="input input-sm mono"
-                      style={{ flex: 1 }}
-                      placeholder="Package da avviare automaticamente (opz. es. com.example.app)"
-                      value={options.package_to_launch ?? ""}
-                      onChange={(e) =>
-                        setOptions((o) => ({ ...o, package_to_launch: e.target.value || null }))
-                      }
-                    />
+                    {inspection.target_type !== "web_static" ? (
+                      <input
+                        className="input input-sm mono"
+                        style={{ flex: 1 }}
+                        placeholder="Package da avviare automaticamente (opz. es. com.example.app)"
+                        value={options.package_to_launch ?? ""}
+                        onChange={(e) =>
+                          setOptions((o) => ({ ...o, package_to_launch: e.target.value || null }))
+                        }
+                      />
+                    ) : (
+                      <span style={{ flex: 1, fontSize: 11.5, color: "var(--text-muted)" }}>
+                        Avvierà un server locale effimero + <code>adb reverse</code> e aprirà il browser Android. Premi Stop in Console per chiuderlo.
+                      </span>
+                    )}
                     <button
                       id="deploy-install-btn"
                       type="button"
@@ -665,9 +789,7 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                       onClick={handleDeploy}
                     >
                       <Play size={13} />
-                      {activeDevice?.state === "device"
-                        ? `Installa su ${activeDevice.model}`
-                        : "Nessun dispositivo pronto"}
+                      {deployBtnLabel}
                     </button>
                   </div>
                 </div>
@@ -1028,14 +1150,25 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                 <div className="panel col">
                   <div className="section-label" style={{ marginBottom: 0 }}>
                     <span>Screenshot Dispositivo</span>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={activeDevice?.state !== "device"}
-                      onClick={handleScreenshot}
-                    >
-                      <Camera size={12} /> Cattura
-                    </button>
+                    <div className="row" style={{ gap: 4 }}>
+                      {screenshot && (
+                        <a
+                          href={screenshot.data_url}
+                          download={`android-${activeDevice?.serial ?? "screen"}.png`}
+                          className="btn btn-sm"
+                        >
+                          <Download size={12} /> PNG
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={activeDevice?.state !== "device"}
+                        onClick={handleScreenshot}
+                      >
+                        <Camera size={12} /> Cattura
+                      </button>
+                    </div>
                   </div>
                   {screenshot ? (
                     <div className="col">
@@ -1052,6 +1185,34 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                 </div>
 
                 <div className="col">
+                  {/* Remote Navigation & Hardware Keys */}
+                  <div className="panel col">
+                    <span className="section-label" style={{ marginBottom: 0 }}>
+                      Tasti Rapidi Dispositivo (Remote Keys)
+                    </span>
+                    <div className="row-wrap">
+                      {[
+                        { code: "KEYCODE_BACK", label: "Back", icon: ArrowLeft },
+                        { code: "KEYCODE_HOME", label: "Home", icon: Home },
+                        { code: "KEYCODE_APP_SWITCH", label: "Recenti", icon: Layers },
+                        { code: "KEYCODE_WAKEUP", label: "Sveglia", icon: Power },
+                        { code: "KEYCODE_VOLUME_UP", label: "Vol+", icon: Volume2 },
+                        { code: "KEYCODE_VOLUME_DOWN", label: "Vol-", icon: Volume1 },
+                      ].map(({ code, label, icon: Icon }) => (
+                        <button
+                          key={code}
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={activeDevice?.state !== "device"}
+                          onClick={() => handleKeyevent(code)}
+                        >
+                          <Icon size={12} /> {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Send Text */}
                   <div className="panel col">
                     <span className="section-label" style={{ marginBottom: 0 }}>
                       Invia Testo al Campo Attivo
@@ -1077,6 +1238,42 @@ export const DeviceLabView: React.FC<DeviceLabViewProps> = ({
                         }
                       >
                         <Send size={12} /> Invia
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Push File to Device */}
+                  <div className="panel col">
+                    <div className="section-label" style={{ marginBottom: 0 }}>
+                      <span>Invia File sul Telefono (<code>adb push</code>)</span>
+                    </div>
+                    <div className="row">
+                      <input
+                        className="input input-sm mono"
+                        style={{ flex: 1 }}
+                        placeholder="Percorso file locale…"
+                        value={pushLocalPath}
+                        onChange={(e) => setPushLocalPath(e.target.value)}
+                      />
+                      <button type="button" className="btn btn-sm" onClick={handlePickPushFile}>
+                        Sfoglia
+                      </button>
+                    </div>
+                    <div className="row">
+                      <input
+                        className="input input-sm mono"
+                        style={{ flex: 1 }}
+                        value={pushDestDir}
+                        onChange={(e) => setPushDestDir(e.target.value)}
+                        placeholder="/sdcard/Download/"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={activeDevice?.state !== "device" || !pushLocalPath.trim()}
+                        onClick={handlePushFile}
+                      >
+                        <FileUp size={12} /> Push
                       </button>
                     </div>
                   </div>

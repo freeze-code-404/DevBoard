@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "devboard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "devboard-core",
  "serde",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "devboard-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "devboard-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "devboard-core",

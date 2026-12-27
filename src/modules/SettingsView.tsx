@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { FolderPlus, Trash2, Download, Upload, Save, RefreshCw } from "lucide-react";
+import { FolderPlus, Trash2, Download, Upload, Save, RefreshCw, Plus } from "lucide-react";
 import type { AdbStatus, AppSettings, OsInfo } from "../lib/types";
 import { backend } from "../lib/backend";
 
@@ -9,6 +9,7 @@ interface SettingsViewProps {
   adbStatus: AdbStatus | null;
   onSave: (next: AppSettings) => Promise<void>;
   onAddRoot: () => void;
+  onAddManualProject?: () => void;
   onRefreshDevices: () => void;
   onToast: (kind: "success" | "error" | "info", text: string) => void;
 }
@@ -19,6 +20,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   adbStatus,
   onSave,
   onAddRoot,
+  onAddManualProject,
   onRefreshDevices,
   onToast,
 }) => {
@@ -87,7 +89,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
           <div className="col" style={{ gap: 6 }}>
             {settings.scan_roots.length === 0 && (
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Nessuna cartella configurata.</div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Nessuna cartella root configurata.</div>
             )}
             {settings.scan_roots.map((r) => (
               <div key={r} className="row-between" style={{ padding: "6px 9px", background: "var(--bg-input)", borderRadius: "var(--radius-xs)", border: "1px solid var(--border-subtle)" }}>
@@ -96,6 +98,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   type="button"
                   className="btn btn-ghost btn-icon sm"
                   onClick={() => onSave({ ...settings, scan_roots: settings.scan_roots.filter((x) => x !== r) })}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Manual Projects */}
+        <div className="panel col">
+          <div className="section-label" style={{ marginBottom: 0 }}>
+            <span>Progetti Aggiunti Manualmente</span>
+            {onAddManualProject && (
+              <button type="button" className="btn btn-sm" onClick={onAddManualProject}>
+                <Plus size={12} /> Aggiungi progetto
+              </button>
+            )}
+          </div>
+          <div className="col" style={{ gap: 6 }}>
+            {settings.manual_projects.length === 0 && (
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Nessun singolo progetto aggiunto manualmente.
+              </div>
+            )}
+            {settings.manual_projects.map((p) => (
+              <div key={p} className="row-between" style={{ padding: "6px 9px", background: "var(--bg-input)", borderRadius: "var(--radius-xs)", border: "1px solid var(--border-subtle)" }}>
+                <span className="mono truncate" style={{ fontSize: 12 }}>{p}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon sm"
+                  onClick={() => onSave({ ...settings, manual_projects: settings.manual_projects.filter((x) => x !== p) })}
                 >
                   <Trash2 size={12} />
                 </button>
@@ -114,7 +147,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="input mono"
                 value={draft.preferred_ide}
                 onChange={(e) => setDraft({ ...draft, preferred_ide: e.target.value })}
-                placeholder="auto (code, cursor, idea64.exe…)"
+                placeholder="auto (code, cursor, windsurf, zed, idea64.exe…)"
               />
             </label>
             <label className="col" style={{ gap: 4, fontSize: 12 }}>

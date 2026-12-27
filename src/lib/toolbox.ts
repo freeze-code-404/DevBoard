@@ -4,6 +4,7 @@ import type { ModuleId } from "./types";
 
 export type ToolboxSubId =
   | "format"
+  | "sql"
   | "jwt"
   | "encode"
   | "hash"
@@ -57,6 +58,15 @@ export function detectSmartClipboard(raw: string): SmartClipboardSuggestion | nu
       /* ignore */
     }
   }
+  if (/^(SELECT|WITH|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b/i.test(t)) {
+    return {
+      kind: "sql",
+      label: "Formatta SQL",
+      targetModule: "toolbox",
+      subTool: "sql",
+      content: t,
+    };
+  }
   if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(t)) {
     return {
       kind: "color",
@@ -87,18 +97,209 @@ export function detectSmartClipboard(raw: string): SmartClipboardSuggestion | nu
   return null;
 }
 
-// --- JSON / YAML / XML / TOML (lightweight) Formatter & Converter ---
-export function parseFormat(input: string, format: "json" | "yaml" | "xml"): unknown {
+// --- JSON / YAML / XML / TOML Formatter & Converter ---
+export function parseFormat(input: string, format: "json" | "yaml" | "xml" | "toml"): unknown {
   if (format === "json") return JSON.parse(input);
   if (format === "yaml") return yaml.load(input);
+  if (format === "toml") return tomlToObject(input);
   return xmlToObject(input);
 }
 
-export function stringifyFormat(data: unknown, format: "json" | "yaml" | "xml" | "toml", minify = false): string {
+export function stringifyFormat(
+  data: unknown,
+  format: "json" | "yaml" | "xml" | "toml",
+  minify = false
+): string {
   if (format === "json") return JSON.stringify(data, null, minify ? 0 : 2);
   if (format === "yaml") return yaml.dump(data, { lineWidth: 100, noRefs: true });
   if (format === "toml") return objectToToml(data);
   return objectToXml(data, "root", minify ? 0 : 2);
+}
+
+function stripTomlComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "#" && !inSingle && !inDouble) return line.slice(0, i);
+  }
+  return line;
+}
+
+function splitTopLevel(str: string, sep: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === "[" || ch === "{") depth++;
+      else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      else if (ch === sep && depth === 0) {
+        parts.push(cur);
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 0 || parts.length > 0) parts.push(cur);
+  return parts;
+}
+
+function parseTomlValue(raw: string): unknown {
+  const v = raw.trim();
+  if (v === "true") return true;
+  if (v === "false") return false;
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    if (v.startsWith("'")) return v.slice(1, -1);
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v.slice(1, -1);
+    }
+  }
+  if (v.startsWith("[") && v.endsWith("]")) {
+    const inner = v.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevel(inner, ",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .map(parseTomlValue);
+  }
+  if (v.startsWith("{") && v.endsWith("}")) {
+    const inner = v.slice(1, -1).trim();
+    const obj: Record<string, unknown> = {};
+    if (!inner) return obj;
+    for (const pair of splitTopLevel(inner, ",")) {
+      const eq = pair.indexOf("=");
+      if (eq === -1) continue;
+      const k = pair.slice(0, eq).trim().replace(/^["']|["']$/g, "");
+      obj[k] = parseTomlValue(pair.slice(eq + 1));
+    }
+    return obj;
+  }
+  const numClean = v.replace(/_/g, "");
+  if (/^[+-]?\d+$/.test(numClean)) return parseInt(numClean, 10);
+  if (/^[+-]?\d+\.\d+([eE][+-]?\d+)?$/.test(numClean)) return parseFloat(numClean);
+  return v;
+}
+
+function setNested(root: Record<string, unknown>, path: string[], value: unknown) {
+  let cursor = root;
+  for (let i = 0; i < path.length - 1; i++) {
+    const key = path[i];
+    if (typeof cursor[key] !== "object" || cursor[key] === null || Array.isArray(cursor[key])) {
+      cursor[key] = {};
+    }
+    cursor = cursor[key] as Record<string, unknown>;
+  }
+  cursor[path[path.length - 1]] = value;
+}
+
+function tomlToObject(input: string): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  let currentPath: string[] = [];
+
+  for (const rawLine of input.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+
+    if (line.startsWith("[[") && line.endsWith("]]")) {
+      const path = line
+        .slice(2, -2)
+        .split(".")
+        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+      if (!path.length) throw new Error(`Sezione TOML non valida: ${line}`);
+      let cursor: Record<string, unknown> = root;
+      for (let i = 0; i < path.length - 1; i++) {
+        if (typeof cursor[path[i]] !== "object" || cursor[path[i]] === null) cursor[path[i]] = {};
+        cursor = cursor[path[i]] as Record<string, unknown>;
+      }
+      const last = path[path.length - 1];
+      if (!Array.isArray(cursor[last])) cursor[last] = [];
+      const arr = cursor[last] as Record<string, unknown>[];
+      const item: Record<string, unknown> = {};
+      arr.push(item);
+      currentPath = [...path, `__idx_${arr.length - 1}`];
+      continue;
+    }
+
+    if (line.startsWith("[") && line.endsWith("]")) {
+      const path = line
+        .slice(1, -1)
+        .split(".")
+        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+      if (!path.length) throw new Error(`Tabella TOML non valida: ${line}`);
+      let cursor = root;
+      for (const seg of path) {
+        if (typeof cursor[seg] !== "object" || cursor[seg] === null || Array.isArray(cursor[seg])) {
+          cursor[seg] = {};
+        }
+        cursor = cursor[seg] as Record<string, unknown>;
+      }
+      currentPath = path;
+      continue;
+    }
+
+    const eq = line.indexOf("=");
+    if (eq === -1) throw new Error(`Riga TOML non valida: ${line}`);
+    const keyPart = line.slice(0, eq).trim();
+    const valPart = line.slice(eq + 1).trim();
+    const keyPath = keyPart
+      .split(".")
+      .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+      .filter(Boolean);
+    const parsedVal = parseTomlValue(valPart);
+
+    // Resolve target object (including array-of-tables pointers)
+    let target: Record<string, unknown> = root;
+    for (let i = 0; i < currentPath.length; i++) {
+      const seg = currentPath[i];
+      if (seg.startsWith("__idx_") && Array.isArray(target)) {
+        target = target[parseInt(seg.slice(6), 10)] as Record<string, unknown>;
+      } else {
+        const next = target[seg];
+        if (Array.isArray(next) && currentPath[i + 1]?.startsWith("__idx_")) {
+          const idx = parseInt(currentPath[i + 1].slice(6), 10);
+          target = next[idx] as Record<string, unknown>;
+          i++;
+        } else {
+          target = next as Record<string, unknown>;
+        }
+      }
+    }
+    setNested(target, keyPath, parsedVal);
+  }
+  return root;
 }
 
 function xmlToObject(xmlStr: string): unknown {
@@ -165,10 +366,195 @@ function objectToToml(data: unknown, prefix = ""): string {
       scalars.push(`${safeKey} = ${JSON.stringify(v ?? "")}`);
     }
   }
-  return [...scalars, ...sections].join("\n\n");
+  const blocks: string[] = [];
+  if (scalars.length) blocks.push(scalars.join("\n"));
+  if (sections.length) blocks.push(sections.join("\n\n"));
+  return blocks.join("\n\n");
 }
 
-// --- JWT Inspector ---
+// --- Offline SQL Formatter ---
+const SQL_MAJOR_CLAUSES = [
+  "LEFT OUTER JOIN",
+  "RIGHT OUTER JOIN",
+  "FULL OUTER JOIN",
+  "INNER JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "CROSS JOIN",
+  "GROUP BY",
+  "ORDER BY",
+  "UNION ALL",
+  "INSERT INTO",
+  "DELETE FROM",
+  "CREATE TABLE",
+  "ALTER TABLE",
+  "DROP TABLE",
+  "RETURNING",
+  "SELECT",
+  "FROM",
+  "WHERE",
+  "HAVING",
+  "LIMIT",
+  "OFFSET",
+  "VALUES",
+  "UPDATE",
+  "SET",
+  "JOIN",
+  "UNION",
+  "WITH",
+];
+
+const SQL_INDENT_CLAUSES = ["AND", "OR", "ON"];
+
+const SQL_KEYWORDS = new Set([
+  "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "ON",
+  "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "GROUP", "BY",
+  "ORDER", "ASC", "DESC", "HAVING", "LIMIT", "OFFSET", "UNION", "ALL", "DISTINCT",
+  "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ALTER",
+  "DROP", "INDEX", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "UNIQUE",
+  "CHECK", "CASE", "WHEN", "THEN", "ELSE", "END", "EXISTS", "BETWEEN", "LIKE",
+  "ILIKE", "RETURNING", "WITH", "COALESCE", "COUNT", "SUM", "AVG", "MIN", "MAX",
+]);
+
+export function formatSql(raw: string, uppercaseKeywords = true): string {
+  const input = raw.trim();
+  if (!input) return "";
+
+  // Tokenize keeping strings & comments intact
+  const tokens: { type: "str" | "comment" | "word" | "punct" | "ws"; val: string }[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      let j = i + 1;
+      while (j < input.length) {
+        if (input[j] === q && input[j + 1] === q) {
+          j += 2;
+        } else if (input[j] === "\\" && q !== "'") {
+          j += 2;
+        } else if (input[j] === q) {
+          j++;
+          break;
+        } else {
+          j++;
+        }
+      }
+      tokens.push({ type: "str", val: input.slice(i, j) });
+      i = j;
+    } else if (ch === "-" && input[i + 1] === "-") {
+      const nl = input.indexOf("\n", i);
+      const end = nl === -1 ? input.length : nl;
+      tokens.push({ type: "comment", val: input.slice(i, end) });
+      i = end;
+    } else if (ch === "/" && input[i + 1] === "*") {
+      const close = input.indexOf("*/", i + 2);
+      const end = close === -1 ? input.length : close + 2;
+      tokens.push({ type: "comment", val: input.slice(i, end) });
+      i = end;
+    } else if (/\s/.test(ch)) {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      tokens.push({ type: "ws", val: " " });
+      i = j;
+    } else if (/[A-Za-z0-9_$.]/.test(ch)) {
+      let j = i + 1;
+      while (j < input.length && /[A-Za-z0-9_$.]/.test(input[j])) j++;
+      const word = input.slice(i, j);
+      const upper = word.toUpperCase();
+      tokens.push({
+        type: "word",
+        val: uppercaseKeywords && SQL_KEYWORDS.has(upper) ? upper : word,
+      });
+      i = j;
+    } else {
+      tokens.push({ type: "punct", val: ch });
+      i++;
+    }
+  }
+
+  // Collapse stream into normalized string (preserving string literals/comments)
+  const nonWs = tokens.filter((t) => t.type !== "ws");
+  const out: string[] = [];
+  let parenDepth = 0;
+
+  for (let idx = 0; idx < nonWs.length; idx++) {
+    const tok = nonWs[idx];
+    if (tok.type === "comment") {
+      out.push(`\n${"  ".repeat(parenDepth)}${tok.val}\n`);
+      continue;
+    }
+
+    // Check multi-word major clauses at top level
+    if (tok.type === "word") {
+      const next1 = nonWs[idx + 1]?.type === "word" ? nonWs[idx + 1].val.toUpperCase() : "";
+      const next2 = nonWs[idx + 2]?.type === "word" ? nonWs[idx + 2].val.toUpperCase() : "";
+      const three = `${tok.val.toUpperCase()} ${next1} ${next2}`;
+      const two = `${tok.val.toUpperCase()} ${next1}`;
+      const one = tok.val.toUpperCase();
+
+      const matched3 = SQL_MAJOR_CLAUSES.find((c) => c === three);
+      const matched2 = !matched3 ? SQL_MAJOR_CLAUSES.find((c) => c === two) : undefined;
+      const matched1 = !matched3 && !matched2 ? SQL_MAJOR_CLAUSES.find((c) => c === one) : undefined;
+
+      if (matched3 || matched2 || matched1) {
+        const phrase = matched3 || matched2 || matched1!;
+        const skip = matched3 ? 2 : matched2 ? 1 : 0;
+        const pad = "  ".repeat(parenDepth);
+        if (out.length > 0) out.push(`\n${pad}`);
+        out.push(uppercaseKeywords ? phrase : phrase.toLowerCase());
+        idx += skip;
+        continue;
+      }
+
+      if (SQL_INDENT_CLAUSES.includes(one)) {
+        out.push(`\n${"  ".repeat(parenDepth + 1)}${uppercaseKeywords ? one : tok.val}`);
+        continue;
+      }
+    }
+
+    if (tok.val === "(") {
+      parenDepth++;
+      const prev = out[out.length - 1] ?? "";
+      const needSpace = prev && !prev.endsWith(" ") && !prev.endsWith("\n") && !/[A-Za-z0-9_]$/.test(prev);
+      out.push(`${needSpace ? " " : ""}(`);
+      continue;
+    }
+    if (tok.val === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      out.push(")");
+      continue;
+    }
+    if (tok.val === ",") {
+      out.push(parenDepth === 0 ? `,\n${"  ".repeat(parenDepth + 1)}` : ", ");
+      continue;
+    }
+    if (tok.val === ";") {
+      out.push(";\n\n");
+      continue;
+    }
+
+    const prev = out[out.length - 1] ?? "";
+    const noSpaceAfter = prev === "" || prev.endsWith("\n") || prev.endsWith(" ") || prev.endsWith("(");
+    out.push(`${noSpaceAfter ? "" : " "}${tok.val}`);
+  }
+
+  return out
+    .join("")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export function minifySql(raw: string): string {
+  return raw
+    .replace(/--[^\n]*/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// --- JWT Inspector & HS256 Signer ---
 export interface JwtResult {
   valid: boolean;
   header: Record<string, unknown>;
@@ -182,12 +568,17 @@ export interface JwtResult {
 }
 
 function base64UrlDecode(segment: string): string {
-  const padded = segment.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(segment.length / 4) * 4, "=");
-  return decodeURIComponent(
-    Array.from(atob(padded))
-      .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
-      .join("")
-  );
+  const norm = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = norm.padEnd(Math.ceil(norm.length / 4) * 4, "=");
+  const bin = atob(padded);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 export function decodeJwt(token: string): JwtResult {
@@ -204,11 +595,11 @@ export function decodeJwt(token: string): JwtResult {
     if (exp !== null) {
       expired = exp < now;
       const diff = Math.abs(exp - now);
-      const hrs = Math.floor(diff / 3600);
+      const days = Math.floor(diff / 86400);
+      const hrs = Math.floor((diff % 86400) / 3600);
       const mins = Math.floor((diff % 3600) / 60);
-      remainingText = expired
-        ? `Scaduto da ${hrs}h ${mins}m`
-        : `Valido per altri ${hrs}h ${mins}m`;
+      const span = days > 0 ? `${days}g ${hrs}h ${mins}m` : `${hrs}h ${mins}m`;
+      remainingText = expired ? `Scaduto da ${span}` : `Valido per altri ${span}`;
     }
     return {
       valid: true,
@@ -233,6 +624,26 @@ export function decodeJwt(token: string): JwtResult {
       error: e instanceof Error ? e.message : "JWT non valido",
     };
   }
+}
+
+export async function signJwtHs256(
+  headerObj: Record<string, unknown>,
+  payloadObj: Record<string, unknown>,
+  secret: string
+): Promise<string> {
+  const enc = new TextEncoder();
+  const h = bytesToBase64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT", ...headerObj })));
+  const p = bytesToBase64Url(enc.encode(JSON.stringify(payloadObj)));
+  const signingInput = `${h}.${p}`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(signingInput));
+  return `${signingInput}.${bytesToBase64Url(new Uint8Array(sigBuf))}`;
 }
 
 // --- Encoding ---
@@ -372,6 +783,13 @@ export function generateUlid(): string {
   return timePart + randPart;
 }
 
+const NANOID_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+export function generateNanoId(length = 21): string {
+  const rnd = new Uint8Array(length);
+  crypto.getRandomValues(rnd);
+  return Array.from(rnd, (b) => NANOID_ALPHA[b & 63]).join("");
+}
+
 export function generateSecret(length = 32, charset = "alnum_sym"): string {
   const sets: Record<string, string> = {
     hex: "0123456789abcdef",
@@ -407,31 +825,44 @@ function sortKeys(v: unknown): unknown {
   return v;
 }
 
-// --- Cron Explainer & Next Runs ---
-function expandCronField(field: string, min: number, max: number): number[] {
+// --- Cron Explainer & Next Runs (Local & UTC accurate, Sunday 0 & 7) ---
+function expandCronField(field: string, min: number, max: number, mapSevenToZero = false): number[] {
   const vals = new Set<number>();
   for (const part of field.split(",")) {
     const [rangePart, stepStr] = part.split("/");
-    const step = stepStr ? Math.max(1, parseInt(stepStr, 10)) : 1;
+    const step = stepStr ? parseInt(stepStr, 10) : 1;
+    if (!Number.isInteger(step) || step <= 0) return [];
     let start = min;
     let end = max;
     if (rangePart !== "*") {
       if (rangePart.includes("-")) {
         const [a, b] = rangePart.split("-");
-        start = Math.max(min, parseInt(a, 10));
-        end = Math.min(max, parseInt(b, 10));
+        start = parseInt(a, 10);
+        end = parseInt(b, 10);
       } else {
         start = parseInt(rangePart, 10);
         end = stepStr ? max : start;
       }
     }
-    if (Number.isNaN(start) || Number.isNaN(end)) return [];
-    for (let i = start; i <= end; i += step) vals.add(i);
+    const maxBound = mapSevenToZero ? 7 : max;
+    if (Number.isNaN(start) || Number.isNaN(end) || start < min || end > maxBound || start > end) {
+      return [];
+    }
+    for (let i = start; i <= end; i += step) {
+      vals.add(mapSevenToZero && i === 7 ? 0 : i);
+    }
   }
   return Array.from(vals).sort((a, b) => a - b);
 }
 
-export function explainCron(expr: string): { description: string; nextRuns: string[]; error?: string } {
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export function explainCron(
+  expr: string,
+  tzMode: "local" | "utc" = "local"
+): { description: string; nextRuns: string[]; error?: string } {
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) {
     return { description: "", nextRuns: [], error: "Inserisci esattamente 5 campi (min ora giorno mese weekday)." };
@@ -441,7 +872,7 @@ export function explainCron(expr: string): { description: string; nextRuns: stri
   const hours = expandCronField(hF, 0, 23);
   const doms = expandCronField(dF, 1, 31);
   const months = expandCronField(moF, 1, 12);
-  const dows = expandCronField(wF, 0, 6);
+  const dows = expandCronField(wF, 0, 6, true);
 
   if (!mins.length || !hours.length || !doms.length || !months.length || !dows.length) {
     return { description: "", nextRuns: [], error: "Uno o più campi cron contengono valori non validi." };
@@ -449,9 +880,15 @@ export function explainCron(expr: string): { description: string; nextRuns: stri
 
   const descParts: string[] = [];
   if (mF === "*" && hF === "*") descParts.push("Ogni minuto");
-  else if (mF.startsWith("*/")) descParts.push(`Ogni ${mF.slice(2)} minuti`);
+  else if (mF.startsWith("*/") && hF === "*") descParts.push(`Ogni ${mF.slice(2)} minuti`);
+  else if (mF.startsWith("*/") && hF.includes("-")) {
+    const [a, b] = hF.split("-");
+    descParts.push(`Ogni ${mF.slice(2)} minuti dalle ${pad2(Number(a))} alle ${pad2(Number(b))}`);
+  } else if (mF.startsWith("*/")) descParts.push(`Ogni ${mF.slice(2)} minuti (ore: ${hF})`);
   else if (hF === "*") descParts.push(`Al minuto ${mF} di ogni ora`);
-  else descParts.push(`Alle ${hF.padStart(2, "0")}:${mF.padStart(2, "0")}`);
+  else if (hF.startsWith("*/")) descParts.push(`Ogni ${hF.slice(2)} ore al minuto ${pad2(Number(mF) || 0)}`);
+  else if (/^\d+$/.test(hF) && /^\d+$/.test(mF)) descParts.push(`Alle ${pad2(Number(hF))}:${pad2(Number(mF))}`);
+  else descParts.push(`Ore ${hF}, minuto ${mF}`);
 
   if (dF !== "*") descParts.push(`il giorno ${dF} del mese`);
   if (moF !== "*") descParts.push(`nel mese ${moF}`);
@@ -464,22 +901,98 @@ export function explainCron(expr: string): { description: string; nextRuns: stri
   const cursor = new Date();
   cursor.setSeconds(0, 0);
   cursor.setMinutes(cursor.getMinutes() + 1);
+  const tzOffsetMin = -cursor.getTimezoneOffset();
+  const tzSign = tzOffsetMin >= 0 ? "+" : "-";
+  const tzLabel =
+    tzMode === "utc"
+      ? "UTC"
+      : `UTC${tzSign}${pad2(Math.floor(Math.abs(tzOffsetMin) / 60))}:${pad2(Math.abs(tzOffsetMin) % 60)}`;
+
   let guard = 0;
   while (nextRuns.length < 8 && guard < 200_000) {
     guard++;
+    const month = (tzMode === "utc" ? cursor.getUTCMonth() : cursor.getMonth()) + 1;
+    const dom = tzMode === "utc" ? cursor.getUTCDate() : cursor.getDate();
+    const dow = tzMode === "utc" ? cursor.getUTCDay() : cursor.getDay();
+    const hour = tzMode === "utc" ? cursor.getUTCHours() : cursor.getHours();
+    const min = tzMode === "utc" ? cursor.getUTCMinutes() : cursor.getMinutes();
+
     if (
-      months.includes(cursor.getMonth() + 1) &&
-      doms.includes(cursor.getDate()) &&
-      dows.includes(cursor.getDay()) &&
-      hours.includes(cursor.getHours()) &&
-      mins.includes(cursor.getMinutes())
+      months.includes(month) &&
+      doms.includes(dom) &&
+      dows.includes(dow) &&
+      hours.includes(hour) &&
+      mins.includes(min)
     ) {
-      nextRuns.push(cursor.toISOString().replace("T", " ").slice(0, 16) + " UTC");
+      const year = tzMode === "utc" ? cursor.getUTCFullYear() : cursor.getFullYear();
+      nextRuns.push(`${year}-${pad2(month)}-${pad2(dom)} ${pad2(hour)}:${pad2(min)} ${tzLabel}`);
     }
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
 
   return { description: descParts.join(" "), nextRuns };
+}
+
+// --- Strict Base Conversion, Byte Size & Chmod ---
+export function parseStrictNumber(input: string, base: 2 | 8 | 10 | 16): number | null {
+  const clean = input.trim().replace(/^0[xXbBoO]/, "").replace(/[\s_]/g, "");
+  if (!clean) return null;
+  const patterns: Record<number, RegExp> = {
+    2: /^[01]+$/,
+    8: /^[0-7]+$/,
+    10: /^[0-9]+$/,
+    16: /^[0-9a-fA-F]+$/,
+  };
+  if (!patterns[base].test(clean)) return null;
+  const val = parseInt(clean, base);
+  return Number.isSafeInteger(val) ? val : null;
+}
+
+export function convertByteUnits(value: number, unit: "B" | "KB" | "MB" | "GB" | "TB") {
+  const mult: Record<string, number> = {
+    B: 1,
+    KB: 1024,
+    MB: 1024 ** 2,
+    GB: 1024 ** 3,
+    TB: 1024 ** 4,
+  };
+  const bytes = Math.max(0, value) * (mult[unit] ?? 1);
+  const fmt = (n: number) => (n >= 1000 || Number.isInteger(n) ? n.toLocaleString("it-IT", { maximumFractionDigits: 2 }) : n.toFixed(4).replace(/\.?0+$/, ""));
+  return {
+    bytes: fmt(bytes),
+    kib: fmt(bytes / 1024),
+    mib: fmt(bytes / 1024 ** 2),
+    gib: fmt(bytes / 1024 ** 3),
+    tib: fmt(bytes / 1024 ** 4),
+    mbSi: fmt(bytes / 1_000_000),
+    gbSi: fmt(bytes / 1_000_000_000),
+  };
+}
+
+export interface ChmodInfo {
+  octal: string;
+  symbolic: string;
+  owner: { r: boolean; w: boolean; x: boolean };
+  group: { r: boolean; w: boolean; x: boolean };
+  other: { r: boolean; w: boolean; x: boolean };
+}
+
+export function parseChmodOctal(octal: string): ChmodInfo | null {
+  const clean = octal.trim().replace(/^0(?=\d{3})/, "");
+  if (!/^[0-7]{3}$/.test(clean)) return null;
+  const toFlags = (d: number) => ({ r: (d & 4) !== 0, w: (d & 2) !== 0, x: (d & 1) !== 0 });
+  const toSym = (f: { r: boolean; w: boolean; x: boolean }) =>
+    `${f.r ? "r" : "-"}${f.w ? "w" : "-"}${f.x ? "x" : "-"}`;
+  const owner = toFlags(Number(clean[0]));
+  const group = toFlags(Number(clean[1]));
+  const other = toFlags(Number(clean[2]));
+  return {
+    octal: clean,
+    symbolic: `${toSym(owner)}${toSym(group)}${toSym(other)}`,
+    owner,
+    group,
+    other,
+  };
 }
 
 // --- Color & WCAG Contrast ---

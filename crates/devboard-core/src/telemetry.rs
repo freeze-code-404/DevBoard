@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sysinfo::{Disks, System};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use sysinfo::{Disks, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessBrief {
@@ -25,6 +27,18 @@ pub struct TelemetrySnapshot {
     pub disk_total_bytes: u64,
     pub uptime_seconds: u64,
     pub top_processes: Vec<ProcessBrief>,
+}
+
+static SHARED_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+
+fn shared_system() -> &'static Mutex<System> {
+    SHARED_SYS.get_or_init(|| {
+        let mut sys = System::new_all();
+        sys.refresh_cpu_usage();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        sys.refresh_cpu_usage();
+        Mutex::new(sys)
+    })
 }
 
 pub fn is_protected_process(pid: u32, name: &str) -> bool {
@@ -58,13 +72,34 @@ pub fn is_protected_process(pid: u32, name: &str) -> bool {
     PROTECTED.iter().any(|p| lower == *p)
 }
 
+/// Returns a map of PID -> (name, cmd, exe, memory_bytes, cpu_percent) reusing the persistent System.
+pub(crate) fn snapshot_process_map() -> HashMap<u32, (String, String, String, u64, f32)> {
+    let mut sys = shared_system().lock().unwrap_or_else(|e| e.into_inner());
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut map = HashMap::new();
+    for (pid, p) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        let name = p.name().to_string_lossy().to_string();
+        let cmd = p
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let exe = p
+            .exe()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default();
+        map.insert(pid_u32, (name, cmd, exe, p.memory(), p.cpu_usage()));
+    }
+    map
+}
+
 pub fn get_telemetry() -> TelemetrySnapshot {
-    let mut sys = System::new_all();
-    sys.refresh_cpu_usage();
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    let mut sys = shared_system().lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_cpu_usage();
     sys.refresh_memory();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes(ProcessesToUpdate::All, true);
 
     let cpu_per_core: Vec<f32> = sys.cpus().iter().map(|c| c.cpu_usage()).collect();
     let cpu_total_percent = if cpu_per_core.is_empty() {
@@ -75,13 +110,19 @@ pub fn get_telemetry() -> TelemetrySnapshot {
 
     let disks = Disks::new_with_refreshed_list();
     let (mut disk_total, mut disk_avail) = (0u64, 0u64);
-    let mut seen_mounts = std::collections::HashSet::new();
+    let mut seen_disks = HashSet::new();
     for disk in disks.list() {
         let mount = disk.mount_point().to_string_lossy().to_string();
-        if mount.starts_with("/snap") || mount.starts_with("/boot") || mount.starts_with("/dev") {
+        if mount.starts_with("/snap")
+            || mount.starts_with("/boot")
+            || mount.starts_with("/dev")
+            || mount.starts_with("/run")
+        {
             continue;
         }
-        if seen_mounts.insert(disk.name().to_string_lossy().to_string()) {
+        // Deduplicate by (device_name, mount_point) so unlabeled Windows volumes (C:\, D:\) are all counted.
+        let key = (disk.name().to_string_lossy().to_string(), mount);
+        if seen_disks.insert(key) {
             disk_total = disk_total.saturating_add(disk.total_space());
             disk_avail = disk_avail.saturating_add(disk.available_space());
         }
@@ -117,7 +158,7 @@ pub fn get_telemetry() -> TelemetrySnapshot {
         .collect();
 
     procs.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
-    procs.truncate(12);
+    procs.truncate(15);
 
     TelemetrySnapshot {
         cpu_total_percent,

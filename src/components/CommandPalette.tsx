@@ -14,6 +14,7 @@ import {
   Sun,
   Moon,
   ArrowRight,
+  Keyboard,
 } from "lucide-react";
 import type { ModuleId, ProjectInfo, Snippet } from "../lib/types";
 import type { ToolboxSubId } from "../lib/toolbox";
@@ -41,6 +42,7 @@ interface CommandPaletteProps {
   onOpenSnippet: (id: string) => void;
   onToggleTheme: () => void;
   onToggleConsole: () => void;
+  onOpenShortcuts: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -56,6 +58,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenSnippet,
   onToggleTheme,
   onToggleConsole,
+  onOpenShortcuts,
 }) => {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -85,16 +88,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ];
 
     const toolList: [ToolboxSubId, string][] = [
-      ["format", "JSON / YAML / XML / TOML Formatter"],
-      ["jwt", "JWT Token Inspector"],
+      ["format", "JSON / YAML / TOML / XML Formatter & Tree"],
+      ["sql", "SQL Formatter & Minifier"],
+      ["jwt", "JWT Inspector & HS256 Signer"],
       ["encode", "Base64 / URL / HTML Encoder"],
       ["hash", "Hash SHA-256 / SHA-512 / MD5 / HMAC"],
-      ["ids", "UUID v4 / v7 / ULID / Password Generator"],
+      ["ids", "UUID v4 / v7 / ULID / NanoID / Secret Generator"],
       ["diff", "Text & JSON Diff"],
-      ["regex", "Regex Tester & Cheat Sheet"],
+      ["regex", "Regex Tester, Capture Groups & Replace"],
       ["timestamp", "Unix Timestamp Converter"],
-      ["cron", "Cron Expression Explainer"],
-      ["convert", "Base Numeriche & Contrasto Colori"],
+      ["cron", "Cron Expression Explainer (Local / UTC)"],
+      ["convert", "Base Numeriche, Byte, chmod & Colori WCAG"],
     ];
     const tools: PaletteItem[] = toolList.map(([id, label]) => ({
       id: `t-${id}`,
@@ -138,10 +142,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <TerminalSquare size={14} />,
         run: onToggleConsole,
       },
+      {
+        id: "act-shortcuts",
+        label: "Mostra scorciatoie da tastiera",
+        group: "Azione",
+        hint: "Ctrl+/",
+        icon: <Keyboard size={14} />,
+        run: onOpenShortcuts,
+      },
     ];
 
     return [...modItems, ...actions, ...projItems, ...tools, ...snipItems];
-  }, [lang, theme, projects, snippets, onNavigate, onOpenProject, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole]);
+  }, [lang, theme, projects, snippets, onNavigate, onOpenProject, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole, onOpenShortcuts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -13,8 +13,10 @@ import type {
   EnvDiffResult,
   EnvEntry,
   EnvFileInfo,
+  GitDetails,
   HttpResponseResult,
   HttpStore,
+  KeyValuePair,
   OsInfo,
   PortEntry,
   ProjectInfo,
@@ -46,9 +48,23 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${text.slice(0, 140)}`);
+      }
+      throw new Error(`Risposta non valida dal backend (HTTP ${res.status})`);
+    }
+  }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    const errMsg =
+      data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+        ? (data as { error: string }).error
+        : `HTTP ${res.status}`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
@@ -157,6 +173,24 @@ export const backend = {
   async saveProjectMeta(path: string, meta: ProjectMeta): Promise<ProjectMeta> {
     if (isTauri()) return invoke("save_project_meta", { path, meta });
     return httpJson("/projects/meta", { method: "POST", body: JSON.stringify({ path, meta }) });
+  },
+
+  async getGitDetails(path: string): Promise<GitDetails> {
+    if (isTauri()) return invoke("get_git_details", { path });
+    return httpJson(`/projects/git?path=${encodeURIComponent(path)}`);
+  },
+
+  async gitQuickAction(
+    path: string,
+    action: "fetch" | "pull" | "stash" | "stash_pop" | "checkout",
+    arg?: string
+  ): Promise<string> {
+    if (isTauri()) return invoke("git_quick_action", { path, action, arg });
+    const r = await httpJson<{ message: string }>("/projects/git/action", {
+      method: "POST",
+      body: JSON.stringify({ path, action, arg }),
+    });
+    return r.message;
   },
 
   async startTask(label: string, command: string, cwd: string): Promise<TaskSummary> {
@@ -290,8 +324,16 @@ export const backend = {
   },
 
   async deviceAction(
-    action: "open_url" | "input_text" | "enable_wifi" | "connect_wifi" | "shell" | "reboot",
-    opts: { serial?: string; value?: string; port?: number }
+    action:
+      | "open_url"
+      | "input_text"
+      | "keyevent"
+      | "push_file"
+      | "enable_wifi"
+      | "connect_wifi"
+      | "shell"
+      | "reboot",
+    opts: { serial?: string; value?: string; dest?: string; port?: number }
   ): Promise<string> {
     if (isTauri()) return invoke("device_action", { action, ...opts });
     const r = await httpJson<{ message: string }>("/devices/action", {
@@ -347,6 +389,16 @@ export const backend = {
     return httpJson("/http/saved", { method: "POST", body: JSON.stringify(saved) });
   },
 
+  async saveHttpEnvVars(envVars: KeyValuePair[]): Promise<HttpStore> {
+    if (isTauri()) return invoke("save_http_env_vars", { envVars });
+    return httpJson("/http/env", { method: "POST", body: JSON.stringify(envVars) });
+  },
+
+  async clearHttpHistory(): Promise<HttpStore> {
+    if (isTauri()) return invoke("clear_http_history");
+    return httpJson("/http/history/clear", { method: "POST" });
+  },
+
   async sendHttpRequest(req: SavedHttpRequest): Promise<HttpResponseResult> {
     if (isTauri()) return invoke("send_http_request", { req });
     return httpJson("/http/send", { method: "POST", body: JSON.stringify(req) });
@@ -357,6 +409,11 @@ export const backend = {
     return httpJson(
       `/net/tcp?host=${encodeURIComponent(host)}&port=${port}&timeout_ms=${timeoutMs}`
     );
+  },
+
+  async batchPortScan(host: string, ports: number[]): Promise<TcpCheckResult[]> {
+    if (isTauri()) return invoke("batch_port_scan", { host, ports });
+    return httpJson("/net/scan", { method: "POST", body: JSON.stringify({ host, ports }) });
   },
 
   async dnsLookup(host: string): Promise<DnsLookupResult> {
@@ -389,6 +446,15 @@ export const backend = {
     return httpJson(
       `/env/diff?env_path=${encodeURIComponent(envPath)}&example_path=${encodeURIComponent(examplePath)}`
     );
+  },
+
+  async createEnvFromExample(examplePath: string): Promise<string> {
+    if (isTauri()) return invoke("create_env_from_example", { examplePath });
+    const r = await httpJson<{ path: string }>("/env/create-from-example", {
+      method: "POST",
+      body: JSON.stringify({ example_path: examplePath }),
+    });
+    return r.path;
   },
 
   async scanArtifacts(roots?: string[]): Promise<ArtifactEntry[]> {

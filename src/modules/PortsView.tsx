@@ -327,15 +327,22 @@ export const PortsView: React.FC<PortsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        onClick={async () => {
-                          try {
-                            const msg = await backend.killProcess(proc.pid, false);
-                            onToast("success", msg);
-                            setTimeout(onRefresh, 350);
-                          } catch (e) {
-                            onToast("error", String(e));
-                          }
-                        }}
+                        onClick={() =>
+                          setConfirmKill({
+                            protocol: "PROC",
+                            local_addr: "",
+                            port: 0,
+                            state: "RUNNING",
+                            pid: proc.pid,
+                            process_name: proc.name,
+                            cmd: proc.cmd || proc.exe,
+                            exe: proc.exe,
+                            memory_bytes: proc.memory_bytes,
+                            cpu_percent: proc.cpu_percent,
+                            is_protected: proc.is_protected,
+                            category: "other",
+                          })
+                        }
                       >
                         <Skull size={12} /> Termina
                       </button>
@@ -352,7 +359,11 @@ export const PortsView: React.FC<PortsViewProps> = ({
         <div className="modal-backdrop" onClick={() => setConfirmKill(null)}>
           <div className="dialog-modal" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()}>
             <div className="dialog-header">
-              <h3>Terminare processo su porta :{confirmKill.port}?</h3>
+              <h3>
+                {confirmKill.port > 0
+                  ? `Terminare processo su porta :${confirmKill.port}?`
+                  : `Terminare processo ${confirmKill.process_name}?`}
+              </h3>
             </div>
             <div className="dialog-body col">
               <div style={{ fontSize: 12.5 }}>

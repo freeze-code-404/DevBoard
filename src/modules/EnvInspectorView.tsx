@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Eye, EyeOff, Copy, Save, Plus, Trash2, KeyRound, GitCompare } from "lucide-react";
+import { Eye, EyeOff, Copy, Save, Plus, Trash2, KeyRound, GitCompare, FilePlus2 } from "lucide-react";
 import type { EnvDiffResult, EnvEntry, EnvFileInfo, ProjectInfo } from "../lib/types";
 import { backend, copyText } from "../lib/backend";
 
@@ -41,20 +41,17 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
     }
   }, [projects, projPath]);
 
-  const loadFiles = async (p: string) => {
+  const loadFiles = async (p: string, keepPath?: string) => {
     if (!p) return;
     try {
       const list = await backend.listEnvFiles(p);
       setFiles(list);
       if (list.length > 0) {
-        const preferred = list.find((f) => !f.is_example) ?? list[0];
-        setActiveFile(preferred.path);
-        const ex = list.find((f) => f.is_example);
-        if (ex && preferred && ex.path !== preferred.path) {
-          backend.diffEnvFiles(preferred.path, ex.path).then(setDiff).catch(() => setDiff(null));
-        } else {
-          setDiff(null);
-        }
+        const chosen =
+          (keepPath ? list.find((f) => f.path === keepPath) : undefined) ??
+          list.find((f) => !f.is_example) ??
+          list[0];
+        setActiveFile(chosen.path);
       } else {
         setActiveFile("");
         setEntries([]);
@@ -69,8 +66,12 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
     if (projPath) loadFiles(projPath);
   }, [projPath]);
 
+  // Read file AND reactively recompute diff against sibling .env.example whenever activeFile or files list changes
   useEffect(() => {
-    if (!activeFile) return;
+    if (!activeFile) {
+      setDiff(null);
+      return;
+    }
     backend
       .readEnvFile(activeFile)
       .then((res) => {
@@ -79,7 +80,15 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
         setRevealed(new Set());
       })
       .catch((e) => onToast("error", String(e)));
-  }, [activeFile]);
+
+    const currentInfo = files.find((f) => f.path === activeFile);
+    const exampleFile = files.find((f) => f.is_example);
+    if (currentInfo && !currentInfo.is_example && exampleFile && exampleFile.path !== activeFile) {
+      backend.diffEnvFiles(activeFile, exampleFile.path).then(setDiff).catch(() => setDiff(null));
+    } else {
+      setDiff(null);
+    }
+  }, [activeFile, files]);
 
   const handleSave = async () => {
     if (!activeFile) return;
@@ -87,7 +96,17 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
       await backend.writeEnvFile(activeFile, entries);
       setDirty(false);
       onToast("success", "File .env salvato preservando commenti.");
-      loadFiles(projPath);
+      await loadFiles(projPath, activeFile);
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
+
+  const handleCreateFromExample = async (examplePath: string) => {
+    try {
+      const createdPath = await backend.createEnvFromExample(examplePath);
+      onToast("success", `Creato ${createdPath.split(/[\\/]/).pop()} dal template!`);
+      await loadFiles(projPath, createdPath);
     } catch (e) {
       onToast("error", String(e));
     }
@@ -115,6 +134,9 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
     });
   };
 
+  const exampleOnly = files.find((f) => f.is_example);
+  const hasRealEnv = files.some((f) => !f.is_example);
+
   return (
     <div className="split-view narrow-left">
       <aside className="explorer-pane">
@@ -128,6 +150,15 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
               <option key={p.path} value={p.path}>{p.name}</option>
             ))}
           </select>
+          {exampleOnly && !hasRealEnv && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => handleCreateFromExample(exampleOnly.path)}
+            >
+              <FilePlus2 size={12} /> Crea .env da {exampleOnly.name}
+            </button>
+          )}
         </div>
         <div className="pane-scroll" style={{ padding: 6 }}>
           {files.length === 0 ? (

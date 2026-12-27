@@ -93,7 +93,17 @@ export const CleanerDockerView: React.FC<CleanerDockerViewProps> = ({ scanRoots,
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 34 }} />
+                  <th style={{ width: 34 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Seleziona tutti gli artefatti"
+                      checked={artifacts.length > 0 && selected.size === artifacts.length}
+                      onChange={(e) => {
+                        if (e.target.checked) setSelected(new Set(artifacts.map((a) => a.path)));
+                        else setSelected(new Set());
+                      }}
+                    />
+                  </th>
                   <th>Progetto</th>
                   <th>Artefatto</th>
                   <th>Percorso</th>
@@ -193,23 +203,63 @@ export const CleanerDockerView: React.FC<CleanerDockerViewProps> = ({ scanRoots,
                       <td style={{ textAlign: "right" }}>
                         <div className="row" style={{ justifyContent: "flex-end", gap: 4 }}>
                           {c.state !== "running" ? (
-                            <button type="button" className="btn btn-sm" onClick={() => backend.dockerAction(c.id, "start").then(loadDocker)}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                backend
+                                  .dockerAction(c.id, "start")
+                                  .then(() => {
+                                    onToast("success", `Avviato ${c.name}`);
+                                    loadDocker();
+                                  })
+                                  .catch((e) => onToast("error", String(e)))
+                              }
+                            >
                               <Play size={11} />
                             </button>
                           ) : (
-                            <button type="button" className="btn btn-sm" onClick={() => backend.dockerAction(c.id, "stop").then(loadDocker)}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                backend
+                                  .dockerAction(c.id, "stop")
+                                  .then(() => {
+                                    onToast("info", `Fermato ${c.name}`);
+                                    loadDocker();
+                                  })
+                                  .catch((e) => onToast("error", String(e)))
+                              }
+                            >
                               <Square size={11} />
                             </button>
                           )}
-                          <button type="button" className="btn btn-sm" onClick={() => backend.dockerAction(c.id, "restart").then(loadDocker)}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              backend
+                                .dockerAction(c.id, "restart")
+                                .then(() => {
+                                  onToast("success", `Riavviato ${c.name}`);
+                                  loadDocker();
+                                })
+                                .catch((e) => onToast("error", String(e)))
+                            }
+                          >
                             <RotateCw size={11} />
                           </button>
                           <button
                             type="button"
                             className="btn btn-sm"
                             onClick={async () => {
-                              const logs = await backend.dockerAction(c.id, "logs", 150);
-                              setDockerLogs({ name: c.name, text: logs });
+                              try {
+                                const logs = await backend.dockerAction(c.id, "logs", 150);
+                                setDockerLogs({ name: c.name, text: logs });
+                              } catch (e) {
+                                onToast("error", String(e));
+                              }
                             }}
                           >
                             <ScrollText size={11} /> Logs

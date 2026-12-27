@@ -9,6 +9,7 @@ import {
   Download,
   Upload,
   Save,
+  CopyPlus,
 } from "lucide-react";
 import type { ProjectInfo, Snippet } from "../lib/types";
 import { backend, copyText } from "../lib/backend";
@@ -16,6 +17,7 @@ import { backend, copyText } from "../lib/backend";
 interface CommandBookViewProps {
   snippets: Snippet[];
   projects: ProjectInfo[];
+  connectedDeviceSerial?: string | null;
   selectedSnippetId: string | null;
   onSelectSnippetId: (id: string | null) => void;
   onSaveSnippets: (items: Snippet[]) => Promise<void>;
@@ -54,6 +56,7 @@ function renderCommand(cmd: string, values: Record<string, string>): string {
 export const CommandBookView: React.FC<CommandBookViewProps> = ({
   snippets,
   projects,
+  connectedDeviceSerial,
   selectedSnippetId,
   onSelectSnippetId,
   onSaveSnippets,
@@ -97,12 +100,18 @@ export const CommandBookView: React.FC<CommandBookViewProps> = ({
   useEffect(() => {
     if (!active) return;
     const init: Record<string, string> = {};
-    for (const v of extractVars(active.command)) init[v.name] = v.defaultValue;
+    for (const v of extractVars(active.command)) {
+      if (v.name.toLowerCase() === "serial" && connectedDeviceSerial) {
+        init[v.name] = connectedDeviceSerial;
+      } else {
+        init[v.name] = v.defaultValue;
+      }
+    }
     setValues(init);
     setEditing(false);
     setDraft(null);
     if (!runCwd && projects[0]) setRunCwd(projects[0].path);
-  }, [active?.id]);
+  }, [active?.id, connectedDeviceSerial]);
 
   const rendered = active ? renderCommand(active.command, values) : "";
 
@@ -119,6 +128,18 @@ export const CommandBookView: React.FC<CommandBookViewProps> = ({
     };
     setDraft(item);
     setEditing(true);
+  };
+
+  const handleDuplicate = async (src: Snippet) => {
+    const copy: Snippet = {
+      ...src,
+      id: crypto.randomUUID(),
+      title: `${src.title} (copia)`,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    await onSaveSnippets([copy, ...snippets]);
+    onSelectSnippetId(copy.id);
+    onToast("success", "Comando duplicato.");
   };
 
   const handleSaveDraft = async () => {
@@ -267,6 +288,9 @@ export const CommandBookView: React.FC<CommandBookViewProps> = ({
                 >
                   <Star size={12} /> {active.favorite ? "Preferito" : "Segna"}
                 </button>
+                <button type="button" className="btn btn-sm" onClick={() => handleDuplicate(active)} title="Duplica comando">
+                  <CopyPlus size={12} />
+                </button>
                 <button type="button" className="btn btn-sm" onClick={() => { setDraft(active); setEditing(true); }}>
                   Modifica
                 </button>
@@ -322,9 +346,27 @@ export const CommandBookView: React.FC<CommandBookViewProps> = ({
                 </div>
                 <pre className="code-output" style={{ minHeight: 80, margin: 0 }}>{rendered}</pre>
                 <div className="row-wrap" style={{ marginTop: 4 }}>
+                  {projects.length > 0 && (
+                    <select
+                      className="select select-sm"
+                      style={{ maxWidth: 190 }}
+                      value={projects.some((p) => p.path === runCwd) ? runCwd : ""}
+                      onChange={(e) => {
+                        if (e.target.value) setRunCwd(e.target.value);
+                      }}
+                      title="Scegli cartella da un progetto"
+                    >
+                      <option value="">Scegli progetto…</option>
+                      {projects.map((p) => (
+                        <option key={p.path} value={p.path}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <input
                     className="input input-sm mono"
-                    style={{ flex: 1, minWidth: 200 }}
+                    style={{ flex: 1, minWidth: 180 }}
                     placeholder="Cartella di esecuzione (cwd)…"
                     value={runCwd}
                     onChange={(e) => setRunCwd(e.target.value)}

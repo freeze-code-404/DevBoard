@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,10 +41,10 @@ struct TaskRecord {
     summary: TaskSummary,
     lines: Vec<LogLine>,
     next_seq: usize,
-    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    kill_tx: Option<oneshot::Sender<()>>,
 }
 
-const MAX_LINES: usize = 2000;
+const MAX_LINES: usize = 2500;
 
 #[derive(Clone)]
 pub struct RunnerManager {
@@ -74,7 +74,18 @@ impl RunnerManager {
     }
 
     pub fn create_synthetic_task(&self, label: &str, command: &str, cwd: &str) -> String {
+        let (id, _) = self.create_cancellable_task(label, command, cwd);
+        id
+    }
+
+    pub fn create_cancellable_task(
+        &self,
+        label: &str,
+        command: &str,
+        cwd: &str,
+    ) -> (String, oneshot::Receiver<()>) {
         let id = Uuid::new_v4().to_string();
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let rec = TaskRecord {
             summary: TaskSummary {
                 id: id.clone(),
@@ -90,15 +101,21 @@ impl RunnerManager {
             },
             lines: Vec::new(),
             next_seq: 0,
-            kill_tx: None,
+            kill_tx: Some(kill_tx),
         };
-        self.tasks.lock().unwrap().insert(id.clone(), rec);
-        self.order.lock().unwrap().insert(0, id.clone());
-        id
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), rec);
+        self.order.lock().unwrap_or_else(|e| e.into_inner()).insert(0, id.clone());
+        (id, kill_rx)
+    }
+
+    pub fn set_task_pid(&self, task_id: &str, pid: Option<u32>) {
+        if let Some(rec) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(task_id) {
+            rec.summary.pid = pid;
+        }
     }
 
     pub fn append_line(&self, task_id: &str, stream: &str, text: String) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = tasks.get_mut(task_id) {
             let line = LogLine {
                 seq: rec.next_seq,
@@ -118,7 +135,7 @@ impl RunnerManager {
     }
 
     pub fn finish_task(&self, task_id: &str, status: &str, exit_code: Option<i32>) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = tasks.get_mut(task_id) {
             rec.summary.status = status.into();
             rec.summary.exit_code = exit_code;
@@ -134,7 +151,7 @@ impl RunnerManager {
         cwd: String,
     ) -> Result<TaskSummary, String> {
         let id = Uuid::new_v4().to_string();
-        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
 
         #[cfg(target_os = "windows")]
         let mut cmd = {
@@ -153,6 +170,19 @@ impl RunnerManager {
             cmd.current_dir(&cwd);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // On Unix, put the child shell in its own process group so stopping kills child trees cleanly.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                // Create a new process group with pgid == pid
+                extern "C" {
+                    fn setpgid(pid: i32, pgid: i32) -> i32;
+                }
+                setpgid(0, 0);
+                Ok(())
+            });
+        }
 
         let mut child = cmd
             .spawn()
@@ -173,7 +203,7 @@ impl RunnerManager {
         };
 
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.insert(
                 id.clone(),
                 TaskRecord {
@@ -183,7 +213,7 @@ impl RunnerManager {
                     kill_tx: Some(kill_tx),
                 },
             );
-            self.order.lock().unwrap().insert(0, id.clone());
+            self.order.lock().unwrap_or_else(|e| e.into_inner()).insert(0, id.clone());
         }
 
         self.append_line(&id, "system", format!("$ {command}"));
@@ -193,31 +223,34 @@ impl RunnerManager {
 
         let mgr_out = self.clone();
         let id_out = id.clone();
-        if let Some(out) = stdout {
-            tokio::spawn(async move {
+        let out_handle = tokio::spawn(async move {
+            if let Some(out) = stdout {
                 let mut reader = BufReader::new(out).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     mgr_out.append_line(&id_out, "stdout", line);
                 }
-            });
-        }
+            }
+        });
 
         let mgr_err = self.clone();
         let id_err = id.clone();
-        if let Some(err) = stderr {
-            tokio::spawn(async move {
+        let err_handle = tokio::spawn(async move {
+            if let Some(err) = stderr {
                 let mut reader = BufReader::new(err).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     mgr_err.append_line(&id_err, "stderr", line);
                 }
-            });
-        }
+            }
+        });
 
         let mgr_wait = self.clone();
         let id_wait = id.clone();
         tokio::spawn(async move {
             tokio::select! {
                 res = child.wait() => {
+                    // Drain remaining stdout/stderr lines before marking task finished
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), out_handle).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), err_handle).await;
                     match res {
                         Ok(status) => {
                             let code = status.code();
@@ -251,7 +284,7 @@ impl RunnerManager {
 
     pub fn stop_task(&self, task_id: &str) -> Result<(), String> {
         let tx = {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let rec = tasks
                 .get_mut(task_id)
                 .ok_or_else(|| format!("Task not found: {task_id}"))?;
@@ -264,8 +297,8 @@ impl RunnerManager {
     }
 
     pub fn list_tasks(&self) -> Vec<TaskSummary> {
-        let order = self.order.lock().unwrap();
-        let tasks = self.tasks.lock().unwrap();
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         order
             .iter()
             .filter_map(|id| tasks.get(id).map(|r| r.summary.clone()))
@@ -273,7 +306,7 @@ impl RunnerManager {
     }
 
     pub fn get_task_logs(&self, task_id: &str, since_seq: usize) -> Result<TaskLogsResponse, String> {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let rec = tasks
             .get(task_id)
             .ok_or_else(|| format!("Task not found: {task_id}"))?;
@@ -291,14 +324,14 @@ impl RunnerManager {
     }
 
     pub fn clear_task(&self, task_id: &str) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let should_remove = tasks
             .get(task_id)
             .map(|r| r.summary.status != "running")
             .unwrap_or(false);
         if should_remove {
             tasks.remove(task_id);
-            self.order.lock().unwrap().retain(|id| id != task_id);
+            self.order.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != task_id);
             Ok(())
         } else if let Some(rec) = tasks.get_mut(task_id) {
             rec.lines.clear();
@@ -309,7 +342,7 @@ impl RunnerManager {
     }
 }
 
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(target_os = "windows")]
     {
         let _ = crate::os::command_no_window("taskkill")
@@ -318,6 +351,11 @@ fn kill_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // Send TERM to the whole process group (-pid), then fallback to single pid
+        let neg = format!("-{pid}");
+        let _ = crate::os::command_no_window("kill")
+            .args(["-TERM", "--", &neg])
+            .output();
         let _ = crate::os::command_no_window("kill")
             .args(["-TERM", &pid.to_string()])
             .output();

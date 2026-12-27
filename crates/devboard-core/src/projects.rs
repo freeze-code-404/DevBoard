@@ -19,6 +19,29 @@ pub struct GitInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitFileChange {
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitBrief {
+    pub hash: String,
+    pub message: String,
+    pub author: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDetails {
+    pub branch: String,
+    pub branches: Vec<String>,
+    pub changes: Vec<GitFileChange>,
+    pub recent_commits: Vec<GitCommitBrief>,
+    pub remote_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredScript {
     pub name: String,
     pub command: String,
@@ -206,6 +229,142 @@ fn read_git_info(dir: &Path) -> GitInfo {
     }
 }
 
+pub fn get_git_details(project_path: &str) -> Result<GitDetails, String> {
+    let dir = Path::new(project_path);
+    if !dir.join(".git").exists() {
+        return Err("Non è un repository Git.".into());
+    }
+
+    let branch = command_no_window("git")
+        .args(["-C", project_path, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let branches = command_no_window("git")
+        .args(["-C", project_path, "branch", "--format=%(refname:short)"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let changes = command_no_window("git")
+        .args(["-C", project_path, "status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.len() >= 4)
+                .map(|l| GitFileChange {
+                    status: l[..2].trim().to_string(),
+                    path: l[3..].trim().to_string(),
+                })
+                .take(80)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let recent_commits = command_no_window("git")
+        .args([
+            "-C",
+            project_path,
+            "log",
+            "-8",
+            "--format=%h%x1f%s%x1f%an%x1f%ct",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut p = line.split('\x1f');
+                    let hash = p.next()?.to_string();
+                    let message = p.next()?.to_string();
+                    let author = p.next()?.to_string();
+                    let timestamp = p.next()?.trim().parse::<i64>().unwrap_or(0);
+                    Some(GitCommitBrief {
+                        hash,
+                        message,
+                        author,
+                        timestamp,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let remote_url = command_no_window("git")
+        .args(["-C", project_path, "remote", "get-url", "origin"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    Ok(GitDetails {
+        branch,
+        branches,
+        changes,
+        recent_commits,
+        remote_url,
+    })
+}
+
+pub fn git_quick_action(
+    project_path: &str,
+    action: &str,
+    arg: Option<&str>,
+) -> Result<String, String> {
+    let dir = Path::new(project_path);
+    if !dir.join(".git").exists() {
+        return Err("Non è un repository Git.".into());
+    }
+    let args: Vec<&str> = match action {
+        "fetch" => vec!["-C", project_path, "fetch", "--prune"],
+        "pull" => vec!["-C", project_path, "pull", "--ff-only"],
+        "stash" => vec!["-C", project_path, "stash", "push", "-u", "-m", "DevBoard quick stash"],
+        "stash_pop" => vec!["-C", project_path, "stash", "pop"],
+        "checkout" => {
+            let b = arg.filter(|s| !s.trim().is_empty()).ok_or("Specifica un branch")?;
+            vec!["-C", project_path, "checkout", b]
+        }
+        _ => return Err(format!("Azione Git non supportata: {action}")),
+    };
+    let out = command_no_window("git")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Git error: {e}"))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(if combined.is_empty() {
+            format!("git {action} completato.")
+        } else {
+            combined
+        })
+    } else {
+        Err(combined)
+    }
+}
+
 pub(crate) fn parse_git_porcelain_v2(output: &str) -> (String, usize, usize, usize, usize) {
     let mut branch = String::new();
     let mut dirty = 0usize;
@@ -234,16 +393,29 @@ pub(crate) fn parse_git_porcelain_v2(output: &str) -> (String, usize, usize, usi
     (branch, dirty, untracked, ahead, behind)
 }
 
+fn detect_js_pkg_manager(dir: &Path) -> &'static str {
+    if dir.join("pnpm-lock.yaml").exists() {
+        "pnpm run"
+    } else if dir.join("yarn.lock").exists() {
+        "yarn"
+    } else if dir.join("bun.lockb").exists() || dir.join("bun.lock").exists() {
+        "bun run"
+    } else {
+        "npm run"
+    }
+}
+
 fn discover_scripts(dir: &Path) -> Vec<DiscoveredScript> {
     let mut scripts = Vec::new();
 
     if let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let runner = detect_js_pkg_manager(dir);
             if let Some(obj) = json.get("scripts").and_then(|s| s.as_object()) {
                 for (name, _val) in obj {
                     scripts.push(DiscoveredScript {
                         name: name.clone(),
-                        command: format!("npm run {name}"),
+                        command: format!("{runner} {name}"),
                         source: "package.json".into(),
                     });
                 }

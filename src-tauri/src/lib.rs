@@ -7,11 +7,11 @@ use devboard_core::{
     network::{self, DnsLookupResult, HttpResponseResult, TcpCheckResult, TlsCertResult},
     os::{self, BrowseResult, OsInfo},
     ports::{self, PortEntry},
-    projects::{self, ProjectInfo},
+    projects::{self, GitDetails, ProjectInfo},
     runner::{TaskLogsResponse, TaskSummary},
     storage::{
-        AppSettings, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore, ProjectMeta,
-        SavedHttpRequest, ScratchpadTab, Snippet,
+        AppSettings, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore, KeyValuePair,
+        ProjectMeta, SavedHttpRequest, ScratchpadTab, Snippet,
     },
     telemetry::{self, TelemetrySnapshot},
     AppState,
@@ -111,6 +111,26 @@ fn save_project_meta(
     meta: ProjectMeta,
 ) -> Result<ProjectMeta, String> {
     projects::update_project_meta(&state.storage, &path, meta)
+}
+
+#[tauri::command]
+async fn get_git_details(path: String) -> Result<GitDetails, String> {
+    tokio::task::spawn_blocking(move || projects::get_git_details(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_quick_action(
+    path: String,
+    action: String,
+    arg: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        projects::git_quick_action(&path, &action, arg.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -284,14 +304,18 @@ fn device_action(
     serial: Option<String>,
     action: String,
     value: Option<String>,
+    dest: Option<String>,
     port: Option<u16>,
 ) -> Result<String, String> {
     let adb = state.storage.load_settings().adb_path;
     let s = serial.unwrap_or_default();
     let v = value.unwrap_or_default();
+    let d = dest.unwrap_or_else(|| "/sdcard/Download/".into());
     match action.as_str() {
         "open_url" => devices::open_url_on_device(&adb, &s, &v),
         "input_text" => devices::input_text_on_device(&adb, &s, &v),
+        "keyevent" => devices::send_keyevent(&adb, &s, &v),
+        "push_file" => devices::push_file_to_device(&adb, &s, &v, &d),
         "enable_wifi" => devices::enable_wifi_adb(&adb, &s, port.unwrap_or(5555)),
         "connect_wifi" => devices::connect_wifi_adb(&adb, &v),
         "shell" => devices::run_adb_shell(&adb, &s, &v),
@@ -378,6 +402,25 @@ fn save_http_saved(
 }
 
 #[tauri::command]
+fn save_http_env_vars(
+    state: State<'_, AppState>,
+    env_vars: Vec<KeyValuePair>,
+) -> Result<HttpStore, String> {
+    let mut store = state.storage.load_http_store();
+    store.env_vars = env_vars;
+    state.storage.save_http_store(&store)?;
+    Ok(store)
+}
+
+#[tauri::command]
+fn clear_http_history(state: State<'_, AppState>) -> Result<HttpStore, String> {
+    let mut store = state.storage.load_http_store();
+    store.history.clear();
+    state.storage.save_http_store(&store)?;
+    Ok(store)
+}
+
+#[tauri::command]
 async fn send_http_request(
     state: State<'_, AppState>,
     req: SavedHttpRequest,
@@ -388,6 +431,11 @@ async fn send_http_request(
 #[tauri::command]
 async fn tcp_port_check(host: String, port: u16, timeout_ms: u64) -> Result<TcpCheckResult, String> {
     Ok(network::tcp_port_check(&host, port, timeout_ms).await)
+}
+
+#[tauri::command]
+async fn batch_port_scan(host: String, ports: Vec<u16>) -> Result<Vec<TcpCheckResult>, String> {
+    Ok(network::batch_port_scan(&host, &ports).await)
 }
 
 #[tauri::command]
@@ -418,6 +466,11 @@ fn write_env_file(path: String, entries: Vec<EnvEntry>) -> Result<(), String> {
 #[tauri::command]
 fn diff_env_files(env_path: String, example_path: String) -> Result<EnvDiffResult, String> {
     env_inspector::diff_env_files(&env_path, &example_path)
+}
+
+#[tauri::command]
+fn create_env_from_example(example_path: String) -> Result<String, String> {
+    env_inspector::create_env_from_example(&example_path)
 }
 
 #[tauri::command]
@@ -467,7 +520,10 @@ pub fn run() {
             if let Some(txt) = clipboard::read_system_clipboard() {
                 if !txt.trim().is_empty() && txt != last_text {
                     last_text = txt.clone();
-                    let _ = clipboard::record_clipboard_item(&cb_storage, &txt);
+                    let s = cb_storage.load_settings();
+                    if s.clipboard_watcher && !s.clipboard_paused {
+                        let _ = clipboard::record_clipboard_item(&cb_storage, &txt);
+                    }
                 }
             }
         }
@@ -493,6 +549,8 @@ pub fn run() {
             kill_process,
             list_projects,
             save_project_meta,
+            get_git_details,
+            git_quick_action,
             start_task,
             list_tasks,
             get_task_logs,
@@ -520,14 +578,18 @@ pub fn run() {
             clipboard_action,
             get_http_store,
             save_http_saved,
+            save_http_env_vars,
+            clear_http_history,
             send_http_request,
             tcp_port_check,
+            batch_port_scan,
             dns_lookup,
             inspect_tls_cert,
             list_env_files,
             read_env_file,
             write_env_file,
             diff_env_files,
+            create_env_from_example,
             scan_artifacts,
             trash_artifacts,
             list_docker_containers,

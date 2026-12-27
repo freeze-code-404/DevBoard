@@ -108,26 +108,59 @@ pub fn open_in_ide(path: &str, ide_cmd: &str) -> Result<(), String> {
     }
 
     #[cfg(target_os = "windows")]
-    let candidates = ["code.cmd", "cursor.cmd", "code", "cursor", "idea64.exe", "rider64.exe"];
-    #[cfg(target_os = "macos")]
-    let candidates = ["code", "cursor", "zed"];
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let candidates = ["code", "cursor", "zed", "codium", "idea"];
-
-    for bin in candidates {
-        if command_no_window(bin).arg(path).spawn().is_ok() {
-            return Ok(());
-        }
-    }
-
-    #[cfg(target_os = "macos")]
     {
-        if command_no_window("open").args(["-a", "Visual Studio Code", path]).spawn().is_ok() {
-            return Ok(());
+        let candidates = [
+            "code.cmd",
+            "cursor.cmd",
+            "windsurf.cmd",
+            "code",
+            "cursor",
+            "zed.exe",
+            "idea64.exe",
+            "rider64.exe",
+        ];
+        for bin in candidates {
+            if command_no_window(bin).arg(path).spawn().is_ok() {
+                return Ok(());
+            }
         }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let extra = [
+                format!(r"{local}\Programs\Microsoft VS Code\bin\code.cmd"),
+                format!(r"{local}\Programs\cursor\resources\app\bin\cursor.cmd"),
+                format!(r"{local}\Programs\Windsurf\bin\windsurf.cmd"),
+            ];
+            for full in extra {
+                if Path::new(&full).is_file() && command_no_window(&full).arg(path).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        return Err("Nessun IDE trovato (VS Code, Cursor, JetBrains). Configura il comando nelle Impostazioni.".into());
     }
 
-    Err("No IDE command found on PATH. Configure your preferred IDE in Settings.".into())
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let candidates = ["code", "cursor", "zed"];
+        #[cfg(not(target_os = "macos"))]
+        let candidates = ["code", "cursor", "zed", "codium", "idea"];
+
+        for bin in candidates {
+            if command_no_window(bin).arg(path).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if command_no_window("open").args(["-a", "Visual Studio Code", path]).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        Err("No IDE command found on PATH. Configure your preferred IDE in Settings.".into())
+    }
 }
 
 /// Opens a terminal window rooted at the given folder.
@@ -257,8 +290,8 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        return command_no_window("cmd.exe")
-            .args(["/C", "start", "", url])
+        return command_no_window("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed to open URL: {e}"));

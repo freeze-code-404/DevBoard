@@ -53,6 +53,96 @@ pub fn tokio_command_no_window(program: &str) -> tokio::process::Command {
     cmd
 }
 
+/// Builds the platform shell invocation for a free-form command line typed by the user.
+///
+/// On Windows the line is passed verbatim (`raw_arg`): the default argument escaping turns `"` into
+/// `\"`, which `cmd.exe` does not understand, so any command containing quotes would break.
+pub fn shell_command(command: &str) -> tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = tokio_command_no_window("cmd.exe");
+        cmd.raw_arg(format!("/D /S /C \"{command}\""));
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = tokio_command_no_window("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+/// Puts the child in its own process group so that stopping it also stops everything it spawned.
+pub fn isolate_process_group(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Decodes process output: UTF-8 when valid, otherwise the Windows console code page (e.g. CP850 on
+/// Italian systems), otherwise a lossy conversion. Never fails, so no output line is ever dropped.
+pub fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(s) = decode_oem(bytes) {
+        return s;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn decode_oem(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            src: *const u8,
+            src_len: i32,
+            dst: *mut u16,
+            dst_len: i32,
+        ) -> i32;
+    }
+    const CP_OEMCP: u32 = 1;
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: both buffers are valid for the lengths passed, and the first call only measures.
+    unsafe {
+        let needed = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written =
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed);
+        (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
+    }
+}
+
+/// Reads a child pipe line by line until EOF, decoding each line with [`decode_output`].
+/// Progress bars that redraw with `\r` are collapsed to their last state.
+pub async fn pump_lines<R>(reader: R, mut on_line: impl FnMut(String))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = decode_output(&buf);
+                let line = text.trim_end_matches(['\n', '\r']);
+                on_line(line.rsplit('\r').next().unwrap_or(line).to_string());
+            }
+        }
+    }
+}
+
 pub fn get_os_info() -> OsInfo {
     let os = if cfg!(target_os = "windows") {
         "windows"
@@ -466,5 +556,18 @@ mod tests {
     fn splits_quoted_commands() {
         let out = split_command_simple(r#""C:\Program Files\App\app.exe" --flag "hello world""#);
         assert_eq!(out, vec![r"C:\Program Files\App\app.exe", "--flag", "hello world"]);
+    }
+
+    #[tokio::test]
+    async fn pumps_lines_that_are_not_valid_utf8() {
+        // 0x8A is "è" in CP850: a strict UTF-8 reader would stop here and lose what follows.
+        let raw: &[u8] = b"prima\r\nil file \x8a pronto\n10%\r50%\r100%\nultima";
+        let mut lines = Vec::new();
+        pump_lines(raw, |l| lines.push(l)).await;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "prima");
+        assert!(lines[1].starts_with("il file ") && lines[1].ends_with(" pronto"));
+        assert_eq!(lines[2], "100%");
+        assert_eq!(lines[3], "ultima");
     }
 }

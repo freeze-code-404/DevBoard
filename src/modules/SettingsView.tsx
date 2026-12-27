@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { FolderPlus, Trash2, Download, Upload, Save, RefreshCw, Plus } from "lucide-react";
 import type { AdbStatus, AppSettings, OsInfo } from "../lib/types";
-import { backend } from "../lib/backend";
+import { backend, isTauri } from "../lib/backend";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -37,7 +37,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       manual_projects: settings.manual_projects,
     });
     onRefreshDevices();
-    onToast("success", "Impostazioni salvate.");
+    try {
+      await backend.setGlobalShortcut(draft.global_shortcut ?? "");
+      onToast("success", "Impostazioni salvate.");
+    } catch (e) {
+      onToast("error", String(e));
+    }
   };
 
   const handleExport = async () => {
@@ -58,7 +63,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const parsed = JSON.parse(await f.text());
       await backend.importBackup(parsed);
-      onToast("success", "Backup importato! Ricarica per vedere tutti i dati.");
+      onToast("success", "Backup importato, ricarico l'interfaccia…");
+      window.setTimeout(() => window.location.reload(), 900);
     } catch (err) {
       onToast("error", String(err));
     }
@@ -194,6 +200,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
         </div>
 
+        {isTauri() && (
+          <div className="panel col">
+            <span className="section-label" style={{ marginBottom: 0 }}>Scorciatoia globale</span>
+            <label className="col" style={{ gap: 4, fontSize: 12 }}>
+              Mostra o nasconde DevBoard da qualunque programma. Lascia vuoto per disattivarla.
+              <input
+                id="settings-global-shortcut"
+                className="input mono"
+                style={{ maxWidth: 260 }}
+                value={draft.global_shortcut ?? ""}
+                onChange={(e) => setDraft({ ...draft, global_shortcut: e.target.value })}
+                placeholder="es. Ctrl+Alt+D"
+              />
+            </label>
+          </div>
+        )}
+
         {/* Preferences */}
         <div className="panel col">
           <span className="section-label" style={{ marginBottom: 0 }}>Aspetto & Privacy</span>
@@ -238,7 +261,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <div style={{ fontWeight: 600 }}>Backup Locale JSON</div>
             <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              Esporta o ripristina impostazioni, note progetto, comandi parametrici, scratchpad e richieste HTTP salvate.
+              Impostazioni, note, comandi, gruppi di avvio, scratchpad e richieste HTTP. Attenzione: include in chiaro le variabili e le credenziali salvate nel client HTTP.
             </div>
           </div>
           <div className="row">

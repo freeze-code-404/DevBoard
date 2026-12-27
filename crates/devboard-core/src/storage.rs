@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// `serde(default)`: a settings file written by another version must never be thrown away just
+/// because a field is missing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub scan_roots: Vec<String>,
     pub manual_projects: Vec<String>,
@@ -17,8 +20,9 @@ pub struct AppSettings {
     pub clipboard_watcher: bool,
     pub clipboard_paused: bool,
     pub mask_env_by_default: bool,
-    #[serde(default)]
     pub github_token: String,
+    /// System-wide hotkey that shows/hides DevBoard (desktop only, empty = disabled).
+    pub global_shortcut: String,
 }
 
 impl Default for AppSettings {
@@ -45,6 +49,7 @@ impl Default for AppSettings {
             clipboard_paused: false,
             mask_env_by_default: true,
             github_token: String::new(),
+            global_shortcut: "Ctrl+Alt+D".into(),
         }
     }
 }
@@ -133,7 +138,7 @@ pub struct HttpHistoryEntry {
 fn default_http_env_vars() -> Vec<KeyValuePair> {
     vec![KeyValuePair {
         key: "BASE_URL".into(),
-        value: "http://127.0.0.1:47890".into(),
+        value: "http://127.0.0.1:3000".into(),
         enabled: true,
     }]
 }
@@ -170,6 +175,54 @@ pub struct DeployHistoryEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchStep {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub cwd: String,
+    /// What to wait for before starting the next step: "none" | "port" | "exit".
+    pub wait: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// A named set of commands, possibly from different projects, started together in order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchGroup {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<LaunchStep>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MockRule {
+    pub id: String,
+    pub enabled: bool,
+    pub method: String, // "ANY" or an HTTP method
+    /// Exact path, or a prefix when it ends with `*`.
+    pub path: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+    pub delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatcherConfig {
+    pub port: u16,
+    pub cors: bool,
+    pub rules: Vec<MockRule>,
+}
+
+impl Default for CatcherConfig {
+    fn default() -> Self {
+        Self { port: 4545, cors: true, rules: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevBoardBackup {
     pub version: u32,
     pub exported_at: i64,
@@ -179,6 +232,11 @@ pub struct DevBoardBackup {
     pub scratchpads: Vec<ScratchpadTab>,
     pub http_store: HttpStore,
     pub deploy_history: Vec<DeployHistoryEntry>,
+    /// Absent in backups made before 0.4.0: importing one must not wipe the current values.
+    #[serde(default)]
+    pub launch_groups: Option<Vec<LaunchGroup>>,
+    #[serde(default)]
+    pub catcher: Option<CatcherConfig>,
 }
 
 pub fn resolve_data_dir() -> PathBuf {
@@ -196,7 +254,15 @@ pub fn resolve_data_dir() -> PathBuf {
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    match serde_json::from_str(&raw) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            // The caller is about to fall back to defaults and overwrite the file: keep a copy so
+            // that a damaged file can still be recovered by hand.
+            let _ = std::fs::copy(path, path.with_extension("json.corrupt"));
+            None
+        }
+    }
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -335,6 +401,22 @@ impl Storage {
         self.save_locked("deploy_history.json", &items)
     }
 
+    pub fn load_launch_groups(&self) -> Vec<LaunchGroup> {
+        read_json(&self.data_dir.join("launch_groups.json")).unwrap_or_default()
+    }
+
+    pub fn save_launch_groups(&self, items: &[LaunchGroup]) -> Result<(), String> {
+        self.save_locked("launch_groups.json", &items)
+    }
+
+    pub fn load_catcher_config(&self) -> CatcherConfig {
+        read_json(&self.data_dir.join("catcher.json")).unwrap_or_default()
+    }
+
+    pub fn save_catcher_config(&self, config: &CatcherConfig) -> Result<(), String> {
+        self.save_locked("catcher.json", config)
+    }
+
     pub fn export_backup(&self) -> DevBoardBackup {
         let mut settings = self.load_settings();
         settings.github_token = String::new();
@@ -347,6 +429,8 @@ impl Storage {
             scratchpads: self.load_scratchpads(),
             http_store: self.load_http_store(),
             deploy_history: self.load_deploy_history(),
+            launch_groups: Some(self.load_launch_groups()),
+            catcher: Some(self.load_catcher_config()),
         }
     }
 
@@ -361,6 +445,12 @@ impl Storage {
         self.save_scratchpads(&backup.scratchpads)?;
         self.save_http_store(&backup.http_store)?;
         self.save_deploy_history(&backup.deploy_history)?;
+        if let Some(groups) = &backup.launch_groups {
+            self.save_launch_groups(groups)?;
+        }
+        if let Some(config) = &backup.catcher {
+            self.save_catcher_config(config)?;
+        }
         Ok(())
     }
 }
@@ -427,9 +517,9 @@ fn seed_http_store() -> HttpStore {
     HttpStore {
         saved: vec![SavedHttpRequest {
             id: Uuid::new_v4().to_string(),
-            name: "DevBoard Local Health".into(),
+            name: "Health check locale".into(),
             method: "GET".into(),
-            url: "http://127.0.0.1:47890/api/health".into(),
+            url: "{{BASE_URL}}/health".into(),
             headers: vec![KeyValuePair {
                 key: "Accept".into(),
                 value: "application/json".into(),
@@ -447,7 +537,7 @@ fn seed_http_store() -> HttpStore {
         history: vec![],
         env_vars: vec![KeyValuePair {
             key: "BASE_URL".into(),
-            value: "http://127.0.0.1:47890".into(),
+            value: "http://127.0.0.1:3000".into(),
             enabled: true,
         }],
     }
@@ -480,5 +570,21 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn keeps_settings_from_other_versions_and_rescues_damaged_files() {
+        let dir = std::env::temp_dir().join(format!("devboard-test3-{}", Uuid::new_v4()));
+        let storage = Storage::new(dir.clone());
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"scan_roots":["/x"],"theme":"light","campo_futuro":1}"#).unwrap();
+        let s = storage.load_settings();
+        assert_eq!((s.scan_roots.len(), s.theme.as_str()), (1, "light"));
+        assert_eq!(s.global_shortcut, "Ctrl+Alt+D");
+
+        std::fs::write(&file, "{ rotto").unwrap();
+        assert_eq!(storage.load_settings().theme, "dark");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.corrupt")).unwrap(), "{ rotto");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

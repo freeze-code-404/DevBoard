@@ -564,7 +564,7 @@ export const GitGraphPanel: React.FC<GitGraphPanelProps> = ({
                         <span className="badge badge-success mono" style={{ minWidth: 22, justifyContent: "center" }}>
                           {f.status}
                         </span>
-                        <span className="mono truncate" style={{ flex: 1, fontSize: 11.5 }}>{f.path}</span>
+                        <span className="mono truncate" style={{ flex: 1, fontSize: 11.5 }} title={f.orig_path ? `${f.orig_path} → ${f.path}` : f.path}>{f.path}</span>
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon sm"
@@ -760,7 +760,8 @@ export const GitGraphPanel: React.FC<GitGraphPanelProps> = ({
         <div className="panel-tight col" style={{ gap: 0, overflow: "hidden" }}>
           <div className="pane-header">
             <span className="pane-title">
-              Diff Anteprima {selectedFile ? `— ${selectedFile.path}` : ""}
+              Diff Anteprima{" "}
+              {selectedFile && <span className="mono" style={{ textTransform: "none", letterSpacing: 0 }}>— {selectedFile.path}</span>}
             </span>
             {selectedFile && (
               <span className="badge">{selectedFile.staged ? "Staged" : "Working Tree"}</span>

@@ -69,6 +69,21 @@ pub(crate) fn substitute_vars(input: &str, vars: &[KeyValuePair]) -> String {
     out
 }
 
+/// reqwest's own message stops at "error sending request"; the useful part ("connection refused",
+/// "certificate expired"…) is in the source chain.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(e) = source {
+        let text = e.to_string();
+        if !parts.iter().any(|p| p.contains(&text)) {
+            parts.push(text);
+        }
+        source = e.source();
+    }
+    parts.join(" → ")
+}
+
 pub async fn send_http_request(
     storage: &Storage,
     req: SavedHttpRequest,
@@ -116,12 +131,12 @@ pub async fn send_http_request(
         }
     };
 
-    {
+    let params: Vec<_> = req.params.iter().filter(|p| p.enabled && !p.key.trim().is_empty()).collect();
+    // `query_pairs_mut` alone already appends a stray `?`, so touch the URL only when needed.
+    if !params.is_empty() {
         let mut qp = url.query_pairs_mut();
-        for p in &req.params {
-            if p.enabled && !p.key.trim().is_empty() {
-                qp.append_pair(p.key.trim(), &substitute_vars(&p.value, env_vars));
-            }
+        for p in params {
+            qp.append_pair(p.key.trim(), &substitute_vars(&p.value, env_vars));
         }
     }
 
@@ -168,7 +183,10 @@ pub async fn send_http_request(
                 headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
             }
             let content_type = headers.get("content-type").cloned().unwrap_or_default();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let (bytes, body_error) = match resp.bytes().await {
+                Ok(b) => (b, None),
+                Err(e) => (Default::default(), Some(format!("Risposta interrotta: {}", error_chain(&e)))),
+            };
             let size_bytes = bytes.len();
             let body = String::from_utf8_lossy(&bytes).to_string();
 
@@ -180,7 +198,7 @@ pub async fn send_http_request(
                 headers,
                 body,
                 content_type,
-                error: None,
+                error: body_error,
             }
         }
         Err(e) => HttpResponseResult {
@@ -191,7 +209,7 @@ pub async fn send_http_request(
             headers: HashMap::new(),
             body: String::new(),
             content_type: String::new(),
-            error: Some(e.to_string()),
+            error: Some(error_chain(&e)),
         },
     };
 

@@ -1,113 +1,354 @@
 # DevBoard
 
-**DevBoard** è un developer command center desktop multipiattaforma (**Windows**, **Linux**, **macOS** — con priorità Windows), leggero (~45–60 MB RAM), 100% locale e offline-first, costruito con **Tauri v2 (Rust)** + **React 19 / TypeScript**.
+**La scrivania dello sviluppatore, in un'unica app desktop.** DevBoard mette insieme quello che di solito è sparso tra dieci finestre: i tuoi progetti e il loro stato Git, i processi e le porte occupate, i test su telefono Android, un client HTTP, i file `.env`, i comandi che non ricordi mai e una cassetta di attrezzi che funziona offline.
 
-Nasce per eliminare i micro-fastidi quotidiani degli sviluppatori fullstack e backend con un'estetica ispirata agli IDE moderni (**Obsidian Dark** & **Nordic Light**, `Inter` + `JetBrains Mono`, navigation rail, command palette `Ctrl+K`, guida scorciatoie `Ctrl+/` e output console integrata `Ctrl+\`` con colori ANSI, filtro log e Rilancia).
+Non sostituisce l'IDE: lo affianca e lo apre. Funziona su **Windows** (piattaforma principale), **Linux** e **macOS**.
 
----
+**Versione attuale: 0.4.0** · [Novità e cronologia versioni](CHANGELOG.md)
 
-## Funzionalità integrate (`v0.3.0`)
+![Progetti: stato Git, note e script di avvio](docs/screenshots/progetti.png)
 
-1. **Project Hub, Schemi & Metriche, Git Graph & PR Center** (`Ctrl+1`) — scansione automatica delle cartelle root e progetti manuali, rilevamento stack (Rust, Node/TS con auto-rilevamento `pnpm`/`yarn`/`bun`/`npm`, Python, Go, Java, Android, Flutter, .NET, Docker), azioni 1-click (IDE inclusi VS Code/Cursor/Windsurf/Zed, Terminale, Explorer, `.env`, Deploy USB), preset personalizzati, bookmark e nota *"Dove avevo lasciato"* con auto-salvataggio, organizzati in **4 schede IDE**:
-   - **Panoramica**: stato Git live con **Git Inspector espandibile**, note rapide, bookmark e run presets/script rilevati.
-   - **Schemi & Metriche**: KPI strip (file, LOC, peso sorgenti, commit totali, dipendenze), **diagramma architetturale SVG interattivo** a layer con curve skip-layer ed **export Mermaid**, barra impilata e tabella linguaggi, grafico LOC delle cartelle principali, **grafico commit 12 settimane**, **heatmap giornaliera 56 giorni** e top contributors.
-   - **Git, Commit & Push**: **grafo DAG multi-corsia in SVG** (HEAD double-ring, ref badge, tag, commit locali non pushati), dettaglio commit con file stats e diff unificato colorato, **Working Tree workbench** (stage/unstage/discard con conferma per file modificati e untracked + anteprima diff), composer **Conventional Commit** (`feat`, `fix`, `refactor`, `docs`, `chore`, `test`), **Commit & Push**, Push con `-u origin` o `--force-with-lease` protetto e creazione branch inline.
-   - **Pull Requests Center**: modalità duale **`gh` CLI + fallback GitHub REST API v3** (con token PAT opzionale nelle Impostazioni, mai esportato nei backup JSON) e link GitHub Compare offline; filtri stato e ricerca, dettaglio con CI checks, commenti, file/diff e commit, azioni `Checkout locale` (anche solo via Git), `Approva`, `Merge` (`squash`/`commit`/`rebase` con conferma), `Chiudi`/`Riapri`, `Mark Ready` e modale **Nuova PR** con pre-push opzionale.
-2. **Port & Process Radar** (`Ctrl+2`) — telemetria reale a basso impatto (CPU, RAM, Disco multi-volume Windows, top processi), tabella porte TCP/UDP in ascolto (**locale-safe su Windows italiano/multilingua** tramite PowerShell `Get-NetTCPConnection` + fallback `netstat`), filtri rapidi (`Dev`, `DB`), protezione automatica dei processi di sistema, Safe Kill con conferma, test rapido in HTTP Inspector ed esposizione USB verso Android (`adb reverse`).
-3. **Android Device Lab (USB / ADB)** (`Ctrl+3`) — rilevamento automatico ADB (Windows, Linux, macOS) e dispositivi collegati via USB/Wi-Fi (modello, Android, API, batteria, risoluzione, IP):
-   - **Installer Dettagliato `.apk` / `.apks` / `.xapk` / `.zip` / Cartella Progetto**: drag & drop nativo Tauri v2 o browse, analisi profonda ZIP + `aapt2 dump badging` (nome app, Package ID, `versionName`/`versionCode`, `minSdk`/`targetSdk`, activity di avvio, ABI native, firme v1/v2-v3, numero DEX, permessi con evidenza dei permessi sensibili), analisi progetti Gradle/Flutter (**flavor** con parser bilanciato e `AndroidManifest.xml`), **check di compatibilità pre-flight** sul dispositivo collegato (confronto SDK/ABI/versione già installata/downgrade), tabella Split-APK/archivio con **selezione multipla checkbox**, flag ADB granulari (`-r`, `-g`, `-t`, `-d`, `pm clear`, disinstalla prima, `build_mode` debug/release, task custom, auto-launch/activity, apertura Logcat filtrato al termine), supporto build+preview per `web_project`, **pipeline live a 5 step** con log inline e **diagnosi errori ADB** con retry 1-click.
-   - **USB Port Bridge (`adb reverse`)**: inoltra le porte locali del PC al telefono e apre subito `http://localhost:<port>` sul browser mobile.
-   - **Logcat viewer** con filtri di livello (`V/D/I/W/E`), ricerca e auto-refresh.
-   - **Package Manager**: avvio, force-stop, pulizia dati e disinstallazione.
-   - **Tools & Shell**: cattura screenshot PNG con download diretto, **Tasti Rapidi Dispositivo** (Back, Home, Recenti, Sveglia, Vol+, Vol-), invio testo con escaping sicuro, **invio file (`adb push`)**, switch ADB Wi-Fi (`tcpip:5555`), reboot/bootloader e console `adb shell`.
-4. **Toolbox Offline** (`Ctrl+4`) — 100% locale e con **Smart Clipboard Detection** live al focus finestra:
-   - **JSON ↔ YAML ↔ TOML ↔ XML** (input & output completi) + **Albero interattivo JSONPath** (click per copiare `$.chiave[0]`).
-   - **SQL Formatter & Minifier** offline.
-   - **JWT Inspector & Generatore/Signer HS256** (Web Crypto locale, verifica scadenza).
-   - **Base64 / Base64URL / URL / HTML** encoder/decoder.
-   - **Hash MD5 / SHA-1 / SHA-256 / SHA-512 / HMAC-SHA256**.
-   - **UUID v4 / v7 / ULID / NanoID / Secret** generator.
-   - **Text & JSON Diff** con canonicalizzazione chiavi.
-   - **Regex Lab** con evidenziatore, **anteprima Find & Replace** e tabella **Gruppi di Cattura (`$1, $2…`)**.
-   - **Unix Timestamp** converter.
-   - **Cron Expression Explainer** con toggle **Fuso Locale / UTC**, supporto domenica `0`/`7` e prossime 8 esecuzioni.
-   - **Basi Numeriche** (validazione rigorosa), **Convertitore Byte** (`KiB/MiB/GiB/MB SI`), **Calcolatore `chmod`** interattivo (`755` ↔ `-rwxr-xr-x`) e **Contrasto Colori WCAG AA/AAA**.
-5. **Command Book Parametrico** (`Ctrl+5`) — libreria ricercabile di comandi (Git, Docker, ADB, Postgres, SQLite, Windows/Linux, cURL, FFmpeg, OpenSSL) con placeholder `{{nome:default}}`, auto-compilazione `{{serial}}` dal dispositivo Android connesso, selettore rapido `cwd` da progetto, duplicazione, copia o esecuzione diretta in Console, import/export JSON.
-6. **HTTP & Network Inspector** (`Ctrl+6`) — client HTTP leggero via Rust (zero limiti CORS), **variabili ambiente `{{BASE_URL}}`**, auto `Content-Type: application/json`, formattazione JSON body, invio risposta in Toolbox, import/export `cURL` bidirezionale, gestione richieste salvate (duplica/elimina) e cronologia svuotabile, più diagnostica rete nativa: **TCP Port Check**, **Multi-Port Quick Scan parallelo** (fino a 24 porte), **DNS Lookup** e **ispezione SSL/TLS X.509** (anche su certificati self-signed o scaduti con avviso dedicato e lista SAN).
-7. **`.env` Inspector & Diff** (`Ctrl+7`) — valori mascherati di default (*Screen-Share Safe*), copia senza rivelare, modifica preservando i commenti, confronto reattivo `.env` vs `.env.example` con aggiunta 1-click delle chiavi mancanti e **creazione 1-click di `.env` da `.env.example`**.
-8. **Scratchpad & Cronologia Appunti** (`Ctrl+8`) — blocco note multi-scheda (Markdown/JSON/SQL/Text con preview Markdown) a salvataggio automatico + cronologia appunti locale filtrabile, invio rapido a Toolbox/HTTP e modalità **Pausa / Incognito**.
-9. **Disk Artifact Cleaner & Docker Monitor** (`Ctrl+9`) — scansione di `node_modules`, `target`, `.venv`, `dist`, `build`, `.next`, `.gradle`, `bin`/`obj` con selezione globale e spostamento sicuro nel Cestino, più micro-dashboard container Docker (Start/Stop/Restart/Logs).
-10. **Impostazioni & Backup JSON** (`Ctrl+,`) — configurazione root progetti e progetti manuali, IDE/Terminale preferito, percorso ADB, **GitHub Personal Access Token** opzionale (sanificato automaticamente nei backup esportati), tema Obsidian Dark / Nordic Light, lingua IT/EN ed export/import completo in JSON.
+- [Cosa risolve](#cosa-risolve)
+- [Installazione](#installazione)
+- [Primi 5 minuti](#primi-5-minuti)
+- [Guida alle funzioni](#guida-alle-funzioni)
+- [Scorciatoie da tastiera](#scorciatoie-da-tastiera)
+- [Dati e privacy](#dati-e-privacy)
+- [Limiti noti](#limiti-noti)
+- [Per chi sviluppa DevBoard](#per-chi-sviluppa-devboard)
 
 ---
 
-## Architettura
+## Cosa risolve
 
-```text
-DevBoard/
-├── crates/
-│   ├── devboard-core/    # Engine Rust multipiattaforma (OS, Git, Porte, ADB, HTTP/TLS, .env, Cleaner, Docker)
-│   └── devboard-server/  # Bridge HTTP local (Axum) per dev/browser mode sulla stessa core API
-├── src-tauri/            # App desktop nativa Tauri v2 (Windows/Linux/macOS, frameless IDE window)
-├── src/                  # Frontend React 19 + TypeScript + Vanilla CSS IDE Design System
-└── .github/workflows/    # Build automatico installer Windows (.msi/.exe), Linux (.deb/.AppImage), macOS (.dmg)
-```
+| Ti è mai capitato… | In DevBoard | Tasti |
+|---|---|---|
+| Riprendere un progetto dopo giorni e non ricordare dov'eri | [Progetti](#1-progetti) | `Ctrl+1` |
+| `Address already in use` sulla porta 3000 | [Porte & Processi](#2-porte--processi) | `Ctrl+2` |
+| Provare al volo un'app sul telefono | [Device Lab](#3-device-lab-android) | `Ctrl+3` |
+| Incollare un token su un sito sconosciuto per decodificarlo | [Toolbox](#4-toolbox-offline) | `Ctrl+4` |
+| Cercare per la centesima volta lo stesso comando `docker` | [Command Book](#5-command-book) | `Ctrl+5` |
+| Fare una chiamata HTTP senza aprire un client da mezzo giga | [HTTP & Rete](#6-http--rete) | `Ctrl+6` |
+| Capire cosa manda davvero un webhook | [Webhook & Mock](#webhook--mock) | `Ctrl+6` |
+| Un'app che non parte per una variabile mancante | [.env Inspector](#7-env-inspector) | `Ctrl+7` |
+| Perdere uno stack trace copiato dieci minuti fa | [Scratchpad & Appunti](#8-scratchpad--appunti) | `Ctrl+8` |
+| Disco pieno di vecchi `node_modules` | [Cleaner & Docker](#9-cleaner--docker) | `Ctrl+9` |
+| Aprire quattro terminali per avviare l'ambiente | [Gruppi di avvio](#gruppi-di-avvio) | `Ctrl+0` |
+| "Cosa ho fatto ieri?" un minuto prima della riunione | [Diario attività](#diario-attività) | `Ctrl+0` |
 
 ---
 
-## Avvio e Build
+## Installazione
 
-### Requisiti
-- **Node.js 20+**
-- **Rust (stable)** tramite [rustup.rs](https://rustup.rs)
-- **Windows (priorità)**: WebView2 (preinstallato su Windows 10/11) + Visual Studio Build Tools C++
+### Con l'installer
+
+Gli installer li costruisce GitHub Actions:
+
+1. Nel repository apri **Actions → Build & Verify DevBoard → Run workflow**.
+2. Al termine trovi in **Releases** una bozza con `.exe` / `.msi` (Windows), `.deb` / `.rpm` / `.AppImage` (Linux) e `.dmg` (macOS).
+
+Gli installer non sono firmati: Windows SmartScreen e macOS mostrano un avviso al primo avvio.
+
+> **Non usare gli installer 0.1.0**: in quella versione l'app desktop si chiude appena si lancia un comando. Il problema è risolto dalla 0.4.0.
+
+### Dal codice sorgente
+
+Servono [Node.js](https://nodejs.org) 20+ e [Rust](https://rustup.rs) stabile, più:
+
+- **Windows**: Visual Studio Build Tools con "Sviluppo di applicazioni desktop con C++" (WebView2 è già incluso in Windows 10/11)
 - **Linux**: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`
 - **macOS**: Xcode Command Line Tools
-- **Opzionale per Device Lab**: Android Platform Tools (`adb`):
-  - Windows: `winget install Google.PlatformTools`
-  - macOS: `brew install --cask android-platform-tools`
-  - Linux: `sudo apt install adb`
 
-### Sviluppo Desktop (Tauri v2)
 ```bash
+git clone https://github.com/freeze-code-404/DevBoard.git
+cd DevBoard
 npm install
-npx tauri dev
-```
-
-### Build Installer Nativo (`.msi` / `.exe` / `.deb` / `.AppImage` / `.dmg`)
-```bash
 npx tauri build
 ```
 
-### Modalità Dev / Server Locale (senza finestra WebView)
-```bash
-# Terminale 1 — Backend Rust (porta 47890)
-cargo run -p devboard-server
+L'installer finisce in `target/release/bundle/`. Per provarla senza installare: `npx tauri dev`.
 
-# Terminale 2 — Frontend Vite (porta 5173)
-npm run dev
+### Programmi facoltativi
+
+DevBoard usa quelli che trova; senza, si disattiva solo la funzione collegata.
+
+| Programma | Serve per | Windows | macOS | Linux (Debian/Ubuntu) |
+|---|---|---|---|---|
+| `git` | Stato, commit, grafo, diario | `winget install Git.Git` | incluso in Xcode CLT | `sudo apt install git` |
+| `adb` | Device Lab | `winget install Google.PlatformTools` | `brew install --cask android-platform-tools` | `sudo apt install adb` |
+| `gh` | Pull request | `winget install GitHub.cli` | `brew install gh` | `sudo apt install gh` |
+| Docker | Monitor container | Docker Desktop | Docker Desktop | Docker Engine |
+
+---
+
+## Primi 5 minuti
+
+1. **Indica dove tieni i progetti.** In *Progetti* premi l'icona della cartella con il `+` e scegli la cartella che li contiene (es. `C:\Users\tu\dev`). DevBoard elenca le sottocartelle dirette che riconosce come progetti; con `+` ne aggiungi uno singolo che sta altrove.
+2. **Lancia uno script.** Apri un progetto e premi **Run** accanto a uno script rilevato: l'output appare nella console in basso.
+3. **Crea un gruppo di avvio** (`Ctrl+0`) con i comandi che usi ogni mattina.
+4. **Prova `Ctrl+K`**: da lì raggiungi ogni progetto, strumento e comando scrivendone il nome.
+5. **Nascondi e richiama** DevBoard con `Ctrl+Alt+D` da qualunque programma.
+
+---
+
+## Guida alle funzioni
+
+### 1. Progetti
+
+L'elenco mostra per ogni progetto tecnologia, branch e numero di file modificati, e si aggiorna quando torni sulla finestra. Riconosce Rust, Node/TypeScript, Python, Go, Java, Android, Flutter, .NET, Tauri e Docker.
+
+In alto: apri nell'**IDE**, nel **terminale** o nella **cartella**, vai ai suoi `.env`, installalo sul telefono, **fissalo** in cima. Sotto, quattro schede.
+
+**Panoramica**
+- **Dove avevo lasciato**: una nota per progetto, per riprendere il filo.
+- **Link rapidi**: staging, documentazione, pannelli.
+- **Script rilevati** da `package.json` (con il gestore giusto: npm, pnpm, yarn o bun), Cargo, Go, Gradle, Flutter e Makefile, più i **preset** che aggiungi tu.
+
+**Schemi & Metriche**
+- Diagramma dell'architettura ricavato dai file del progetto, copiabile in formato Mermaid.
+- Righe di codice per linguaggio e cartella, commit delle ultime 12 settimane, contributori.
+
+**Git, Commit & Push**
+- **Grafo dei commit** con branch, tag e commit non ancora pushati; clic su un commit per file e diff.
+- **Stage, unstage e scarto** dei singoli file con anteprima. I file nuovi scartati vanno nel **Cestino**; per quelli già tracciati lo scarto è definitivo e chiede conferma.
+- **Commit** con prefissi Conventional Commits, **push** (anche `--force-with-lease`), fetch, pull solo fast-forward, stash, creazione e cambio branch.
+
+**Pull Requests** (repository GitHub)
+- Elenco, dettaglio con CI, commenti e diff; checkout locale, approvazione, merge, chiusura, creazione.
+- Usa `gh` se hai fatto `gh auth login`, altrimenti un token GitHub impostabile nelle *Impostazioni*.
+
+![Git: working tree, diff e grafo dei commit](docs/screenshots/git.png)
+
+### 2. Porte & Processi
+
+- Porte in ascolto con processo, PID, memoria e comando. Filtri per sviluppo, database, TCP e UDP (su macOS solo TCP).
+- **Kill** con conferma. I processi di sistema sono protetti e non si possono terminare da qui.
+- Da ogni porta: aprila nel client HTTP oppure rendila raggiungibile dal telefono via USB.
+- CPU, RAM, disco e i processi che consumano più memoria.
+
+### 3. Device Lab (Android)
+
+Installa e prova app su un telefono collegato via USB.
+
+**Preparare il telefono** (una volta sola): *Impostazioni → Informazioni sul telefono*, tocca sette volte **Numero build**; poi in *Opzioni sviluppatore* attiva **Debug USB**. Collega il cavo e accetta la richiesta sul telefono.
+
+**Cosa puoi installare**: trascina il file o la cartella, oppure sfoglia.
+
+| Contenuto | Cosa succede |
+|---|---|
+| `.apk` | Installazione diretta |
+| `.apks`, `.xapk` o APK divisi | Installazione multipla |
+| `.zip` | Estratto, poi installa l'APK o compila il progetto che contiene |
+| Progetto **Gradle** o **Flutter** | Compilato (debug o release) e installato |
+| Progetto **web** o cartella con `index.html` | Servito via USB e aperto nel browser del telefono |
+
+Prima di installare vedi versione, permessi sensibili, firma e **compatibilità con il telefono** (versione Android, architettura, downgrade). Se l'installazione fallisce, DevBoard spiega l'errore di `adb` e propone come riprovare. Alcuni dettagli dell'APK richiedono `aapt2`, incluso negli Android SDK Build Tools.
+
+**Altre schede**
+- **USB Port Bridge**: `localhost:3000` sul telefono raggiunge il server sul tuo PC.
+- **Logcat** filtrabile per livello e testo.
+- **Pacchetti**: avvia, ferma, cancella dati, disinstalla.
+- **Tools & Shell**: screenshot, tasti rapidi, invio di testo e file, ADB via Wi‑Fi, riavvio, shell.
+
+![Device Lab: analisi di un APK prima dell'installazione (dispositivo simulato)](docs/screenshots/device-lab.png)
+
+### 4. Toolbox offline
+
+Undici strumenti che lavorano sul tuo PC: nessun dato incollato viene inviato in rete.
+
+| Strumento | Cosa fa |
+|---|---|
+| JSON / YAML / TOML / XML | Formatta, minimizza, converte; albero JSON con copia del percorso |
+| SQL Formatter | Formatta e minimizza query |
+| JWT | Decodifica e controlla la scadenza; crea token HS256 |
+| Base64 / URL / HTML | Codifica e decodifica |
+| Hash & HMAC | MD5, SHA‑1, SHA‑256, SHA‑512, HMAC‑SHA256 |
+| Generatori | UUID v4/v7, ULID, NanoID, segreti casuali |
+| Diff | Confronta testi o JSON ignorando l'ordine delle chiavi |
+| Regex Lab | Evidenzia corrispondenze, gruppi e sostituzioni |
+| Timestamp | Unix ↔ data leggibile |
+| Cron | Spiega l'espressione e mostra le prossime esecuzioni (ora locale o UTC) |
+| Basi, byte, chmod, colori | Conversioni numeriche, permessi Unix, contrasto WCAG |
+
+**Riconoscimento degli appunti**: quando torni su DevBoard dopo aver copiato un JSON, un JWT, una query SQL, un timestamp, un'espressione cron, un colore o un comando `curl`, in alto a destra compare un pulsante che apre lo strumento giusto già compilato.
+
+### 5. Command Book
+
+Una raccolta di comandi pronti (Git, Docker, ADB, database, sistema, HTTP, FFmpeg, OpenSSL) a cui aggiungi i tuoi.
+
+Le parti variabili si scrivono `{{nome:valore predefinito}}`:
+
+```text
+docker logs -f --tail {{lines:100}} {{container:api}}
 ```
 
-### Test & Verifica
+Compili i campi, scegli la cartella e premi **Copia** o **Esegui**. `{{serial}}` si riempie da solo con il telefono collegato. Importi ed esporti la raccolta in JSON.
+
+### 6. HTTP & Rete
+
+**Client HTTP**: richieste con parametri, header, autenticazione Bearer/Basic e body. Le variabili come `{{BASE_URL}}` si definiscono in **Env** e valgono ovunque. Importa ed esporta `curl`, salva le richieste, ritrova le ultime 50 nella cronologia.
+
+**Diagnostica rete**: porta TCP raggiungibile, scansione di più porte insieme (fino a 24), DNS, certificato TLS con scadenza e domini.
+
+#### Webhook & Mock
+
+Un indirizzo locale (`http://127.0.0.1:4545`) che registra ogni richiesta ricevuta e risponde come decidi tu.
+
+- **Per provare un webhook**: imposta quell'indirizzo come destinazione e vedi metodo, header e body. **Rispedisci** apre la richiesta nel client HTTP, pronta per essere mandata al tuo servizio tutte le volte che serve.
+- **Per lavorare senza backend**: in **Risposte mock** definisci metodo, percorso (`/api/*` vale per tutto ciò che inizia così), stato HTTP, corpo e ritardo. Utile anche per simulare un errore 500 o un server lento.
+
+L'indirizzo è raggiungibile solo dal tuo PC. Per ricevere da un servizio esterno serve un tunnel, per esempio:
+
 ```bash
-cargo test --workspace
-cargo check --workspace
-npm run build
+stripe listen --forward-to localhost:4545
 ```
+
+![Webhook ricevuto e risposta mock](docs/screenshots/webhook.png)
+
+### 7. .env Inspector
+
+- I valori sono **mascherati**: puoi condividere lo schermo senza mostrare segreti.
+- **Confronto con `.env.example`**: chiavi mancanti, in più o vuote; quelle mancanti si aggiungono con un clic.
+- Se il progetto ha solo `.env.example`, crea il `.env` a partire da quello.
+- Il salvataggio tocca **solo le righe modificate**: commenti, virgolette, chiavi su più righe e fine riga restano identici.
+
+![.env mascherato e confronto con .env.example](docs/screenshots/env.png)
+
+### 8. Scratchpad & Appunti
+
+- **Blocco note** a schede (Markdown con anteprima, JSON, SQL, testo) che si salva da solo.
+- **Cronologia appunti**: gli ultimi 60 testi copiati, più quelli fissati. Filtri per tipo e invio diretto agli strumenti.
+- **Pausa** (dalla barra in basso, *Clip ON/OFF*): attivala prima di copiare password.
+
+### 9. Cleaner & Docker
+
+- **Cleaner**: trova `node_modules`, `target`, `.venv`, `dist`, `build`, `.next`, `.gradle` e simili, con dimensione e giorni di inattività, e li sposta nel **Cestino**. Lo spazio si libera davvero quando lo svuoti. Le cartelle con file versionati in Git non vengono mai proposte.
+- **Docker**: elenco dei container con avvio, arresto, riavvio e log.
+
+### 10. Avvio & Attività
+
+#### Gruppi di avvio
+
+Avvia con un clic tutto quello che serve per lavorare, anche da progetti diversi e nell'ordine giusto. Per ogni passo scegli quando proseguire:
+
+| Opzione | Quando usarla | Esempio |
+|---|---|---|
+| **subito** | Non serve aspettare | worker, watcher |
+| **quando risponde la porta** | Il passo dopo ha bisogno di questo servizio | database su 5432, API su 3000 |
+| **quando il comando è finito** | Operazione che termina | migrazioni, build |
+
+Se un passo fallisce, l'avvio si ferma lì e ti dice perché; se la porta è già occupata, ti dice da quale processo. **Ferma tutto** chiude l'intero gruppo. I gruppi si avviano anche da `Ctrl+K`.
+
+![Gruppo di avvio in esecuzione con i log dell'API](docs/screenshots/avvio.png)
+
+#### Diario attività
+
+I commit di oggi, da ieri, degli ultimi 7 o 30 giorni in **tutti** i progetti, con ciò che è rimasto in sospeso: file da committare, commit da pushare, stash e note. **Copia riepilogo** lo prepara in Markdown per lo standup o il rapportino. I tuoi commit sono riconosciuti dall'e-mail configurata in Git.
+
+![Diario attività nel tema chiaro](docs/screenshots/diario-light.png)
+
+### Console, palette e barra di stato
+
+- **Console** (`` Ctrl+` ``): un'etichetta per processo, colori ANSI, filtro, copia, stop e rilancio. Mentre un processo è attivo puoi **rispondergli** dal campo in basso (es. `y`).
+- **Chiudendo DevBoard i processi avviati da lì vengono fermati**, dopo una conferma: niente server dimenticati che occupano porte.
+- **Barra in basso**: repository modificati, porte, telefono, CPU/RAM, stato appunti e lingua; quasi tutto è cliccabile.
+
+### Impostazioni
+
+Cartelle dei progetti, IDE e terminale preferiti (`auto` cerca quelli installati), percorso di `adb`, token GitHub, scorciatoia globale, tema **Obsidian Dark** o **Nordic Light**, lingua, backup.
 
 ---
 
 ## Scorciatoie da tastiera
 
-| Shortcut | Azione |
+Su macOS vale anche `Cmd` al posto di `Ctrl`.
+
+| Tasti | Azione |
 |---|---|
-| `Ctrl+K` | Apri Command Palette globale |
-| `Ctrl+/` | Apri guida scorciatoie da tastiera |
-| `Ctrl+1` … `Ctrl+9` | Passa ai moduli principali |
-| `Ctrl+,` | Apri Impostazioni |
-| `Ctrl+\`` | Mostra / nascondi Console Output |
+| `Ctrl+K` | Cerca progetti, strumenti, comandi e azioni |
+| `Ctrl+1` … `Ctrl+9`, `Ctrl+0` | Vai al modulo |
+| `` Ctrl+` `` | Mostra o nascondi la console |
+| `Ctrl+,` | Impostazioni |
+| `Ctrl+/` | Elenco delle scorciatoie |
+| `Ctrl+Alt+D` | Mostra o nascondi DevBoard da qualunque programma (modificabile) |
 
 ---
 
+## Dati e privacy
+
+Nessun account, nessuna telemetria. DevBoard va in rete solo quando glielo chiedi: richieste HTTP, diagnostica, `git fetch`/`pull`/`push`, pull request GitHub.
+
+I dati sono file JSON leggibili:
+
+| Sistema | Cartella |
+|---|---|
+| Windows | `%APPDATA%\devboard\DevBoard\data` |
+| macOS | `~/Library/Application Support/dev.devboard.DevBoard` |
+| Linux | `~/.local/share/devboard` |
+
+Da sapere:
+
+- I file **non sono cifrati**. Token GitHub, credenziali e variabili del client HTTP e cronologia appunti sono in chiaro, protetti solo dal tuo account utente.
+- Il **backup** esclude il token GitHub e la cronologia appunti, ma **include** variabili e credenziali del client HTTP: non condividerlo alla leggera.
+- Se un file risulta danneggiato, ne resta una copia con estensione `.json.corrupt`.
+
+---
+
+## Limiti noti
+
+- **Android**: il flusso di installazione è stato provato con un `adb` simulato, non ancora con un telefono fisico.
+- **Interfaccia in inglese parziale**: l'opzione *English* traduce soprattutto i nomi dei moduli.
+- **iOS** non è supportato: Device Lab funziona solo con Android.
+- **Progetti annidati**: vengono cercati solo un livello sotto ogni cartella indicata.
+- **Linux con Wayland**: la scorciatoia globale può non funzionare, dipende dal compositor.
+
+---
+
+## Per chi sviluppa DevBoard
+
+```text
+crates/devboard-core/    Logica in Rust: Git, processi, porte, adb, HTTP, .env, webhook…
+crates/devboard-server/  Le stesse funzioni via HTTP locale, per lavorare dal browser
+src-tauri/               App desktop (Tauri v2)
+src/                     Interfaccia (React 19 + TypeScript, CSS senza framework)
+  modules/               Una vista per modulo
+  components/            Pannelli condivisi (console, palette, grafo Git…)
+```
+
+Ogni funzione sta in `devboard-core` ed è esposta due volte: come comando Tauri in `src-tauri/src/lib.rs` e come rotta in `devboard-server`. `src/lib/backend.ts` sceglie quale usare.
+
+> I comandi Tauri non `async` vanno dichiarati `#[tauri::command(async)]`. Con `#[tauri::command]` semplice girano sul thread principale, fuori dal runtime Tokio: avviare un processo da lì fa chiudere l'app. Nel browser il problema non si vede, quindi prova sempre anche l'app desktop.
+
+**App desktop con ricaricamento automatico**
+
+```bash
+npx tauri dev
+```
+
+**Nel browser**, con due terminali, poi apri `http://localhost:5173`:
+
+```bash
+cargo run -p devboard-server
+```
+
+```bash
+npm run dev
+```
+
+Il server ascolta solo su `127.0.0.1` e rifiuta le richieste di altri siti, perché può eseguire comandi. `DEVBOARD_PORT` cambia la porta (predefinita 47890; il proxy di Vite punta a quella) e `DEVBOARD_DATA_DIR` la cartella dei dati, utile per non toccare quelli veri durante le prove.
+
+**Controlli prima di un commit**
+
+```bash
+cargo test -p devboard-core -p devboard-server
+```
+
+```bash
+npm run build
+```
+
+A ogni push GitHub Actions ripete i controlli su Windows, Linux e macOS. Per una nuova versione aggiorna il numero in `Cargo.toml`, `package.json` e `src-tauri/tauri.conf.json`, poi crea il tag `vX.Y.Z`: gli installer finiscono in una release in bozza.
+
 ## Licenza
+
 MIT

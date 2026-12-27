@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,35 +90,105 @@ pub fn list_env_files(project_path: &str) -> Vec<EnvFileInfo> {
     found
 }
 
-pub(crate) fn parse_env_content(raw: &str) -> Vec<EnvEntry> {
-    let mut entries = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
+/// One `KEY=value` assignment located in the source file.
+struct Assignment {
+    /// Range of source lines `[start, end)`: quoted values may span several lines.
+    start: usize,
+    end: usize,
+    export: bool,
+    key: String,
+    value: String,
+    quote: Option<char>,
+    /// Whatever follows the value on its last line, e.g. `  # inline comment`.
+    trailing: String,
+}
+
+/// Finds the closing quote in `text`, honouring backslash escapes inside double quotes.
+fn find_closing_quote(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_assignments(lines: &[&str]) -> Vec<Assignment> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        i += 1;
+        let trimmed = lines[start].trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        let Some((k, v)) = cleaned.split_once('=') else {
+        let (export, body) = match trimmed.strip_prefix("export ") {
+            Some(rest) => (true, rest),
+            None => (false, trimmed),
+        };
+        let Some((k, v)) = body.split_once('=') else {
             continue;
         };
         let key = k.trim().to_string();
         if key.is_empty() {
             continue;
         }
-        let mut value = v.trim().to_string();
-        if (value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
-            || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2)
-        {
-            value = value[1..value.len() - 1].to_string();
+        let raw = v.trim_start();
+        let mut push = |end, value, quote, trailing| {
+            out.push(Assignment { start, end, export, key: key.clone(), value, quote, trailing })
+        };
+
+        if let Some(q) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let mut text = raw[1..].to_string();
+            let mut end = start + 1;
+            let mut close = find_closing_quote(&text, q);
+            while close.is_none() && end < lines.len() {
+                text.push('\n');
+                text.push_str(lines[end]);
+                end += 1;
+                close = find_closing_quote(&text, q);
+            }
+            if let Some(pos) = close {
+                let inner = &text[..pos];
+                let value = if q == '"' { inner.replace("\\\"", "\"") } else { inner.to_string() };
+                push(end, value, Some(q), text[pos + 1..].to_string());
+                i = end;
+                continue;
+            }
+            // Unbalanced quote: fall through and read it as a plain single-line value.
         }
-        entries.push(EnvEntry {
-            is_secret: looks_secret_key(&key),
-            key,
-            value,
-            line_number: idx + 1,
-        });
+
+        // An unquoted value ends at the first `#` preceded by whitespace.
+        let cut = raw
+            .char_indices()
+            .find(|(p, c)| {
+                *c == '#' && (*p == 0 || raw[..*p].ends_with(char::is_whitespace))
+            })
+            .map_or(raw.len(), |(p, _)| p);
+        let value = raw[..cut].trim_end().to_string();
+        let trailing = raw[value.len()..].trim_end().to_string();
+        push(start + 1, value, None, trailing);
     }
-    entries
+    out
+}
+
+pub(crate) fn parse_env_content(raw: &str) -> Vec<EnvEntry> {
+    let lines: Vec<&str> = raw.lines().collect();
+    parse_assignments(&lines)
+        .into_iter()
+        .map(|a| EnvEntry {
+            is_secret: looks_secret_key(&a.key),
+            key: a.key,
+            value: a.value,
+            line_number: a.start + 1,
+        })
+        .collect()
 }
 
 pub fn read_env_file(file_path: &str) -> Result<Vec<EnvEntry>, String> {
@@ -128,56 +198,68 @@ pub fn read_env_file(file_path: &str) -> Result<Vec<EnvEntry>, String> {
 }
 
 pub fn write_env_file(file_path: &str, entries: &[EnvEntry]) -> Result<(), String> {
-    let existing = std::fs::read_to_string(file_path).unwrap_or_default();
-    let mut desired: BTreeMap<String, String> = BTreeMap::new();
-    for e in entries {
-        if !e.key.trim().is_empty() {
-            desired.insert(e.key.trim().to_string(), e.value.clone());
-        }
-    }
-
-    let mut written_keys: HashSet<String> = HashSet::new();
-    let mut output_lines: Vec<String> = Vec::new();
-
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            output_lines.push(line.to_string());
-            continue;
-        }
-        let prefix_export = if trimmed.starts_with("export ") { "export " } else { "" };
-        let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        if let Some((k, _)) = cleaned.split_once('=') {
-            let key = k.trim();
-            if let Some(new_val) = desired.get(key) {
-                let formatted = format_env_value(new_val);
-                output_lines.push(format!("{prefix_export}{key}={formatted}"));
-                written_keys.insert(key.to_string());
-            }
-            // Deleted keys are omitted
-        } else {
-            output_lines.push(line.to_string());
-        }
-    }
-
-    for e in entries {
-        let key = e.key.trim();
-        if !key.is_empty() && !written_keys.contains(key) {
-            output_lines.push(format!("{key}={}", format_env_value(&e.value)));
-            written_keys.insert(key.to_string());
-        }
-    }
-
-    let final_content = format!("{}\n", output_lines.join("\n"));
-    std::fs::write(file_path, final_content)
+    let existing = match std::fs::read_to_string(file_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Impossibile leggere {file_path}: {e}")),
+    };
+    std::fs::write(file_path, merge_env_content(&existing, entries))
         .map_err(|e| format!("Impossibile salvare {file_path}: {e}"))
 }
 
-fn format_env_value(val: &str) -> String {
-    if val.contains(' ') || val.contains('#') || val.contains('"') || val.contains('\'') {
-        format!("\"{}\"", val.replace('"', "\\\""))
-    } else {
-        val.to_string()
+/// Applies `entries` to `existing`, touching only the assignments whose value really changed.
+/// Everything else (comments, quoting, inline notes, multi-line keys, line endings) stays identical.
+fn merge_env_content(existing: &str, entries: &[EnvEntry]) -> String {
+    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = existing.lines().collect();
+    let assignments = parse_assignments(&lines);
+
+    // A key may legitimately appear twice, so values are matched to lines in order.
+    let mut desired: BTreeMap<&str, VecDeque<&str>> = BTreeMap::new();
+    for e in entries {
+        let key = e.key.trim();
+        if !key.is_empty() {
+            desired.entry(key).or_default().push_back(&e.value);
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    for a in &assignments {
+        out.extend(lines[cursor..a.start].iter().map(|l| l.to_string()));
+        cursor = a.end;
+        let Some(value) = desired.get_mut(a.key.as_str()).and_then(|q| q.pop_front()) else {
+            continue; // the key was deleted
+        };
+        if value == a.value {
+            out.extend(lines[a.start..a.end].iter().map(|l| l.to_string()));
+        } else {
+            let export = if a.export { "export " } else { "" };
+            let formatted = format_env_value(value, a.quote);
+            out.push(format!("{export}{}={formatted}{}", a.key, a.trailing));
+        }
+    }
+    out.extend(lines[cursor..].iter().map(|l| l.to_string()));
+
+    for e in entries {
+        let key = e.key.trim();
+        if let Some(value) = desired.get_mut(key).and_then(|q| q.pop_front()) {
+            out.push(format!("{key}={}", format_env_value(value, None)));
+        }
+    }
+
+    let mut text = out.join(eol);
+    text.push_str(eol);
+    text
+}
+
+fn format_env_value(val: &str, quote: Option<char>) -> String {
+    let needs_quotes = val.contains(|c: char| c.is_whitespace() || matches!(c, '#' | '"' | '\''));
+    match quote {
+        Some('\'') if !val.contains('\'') => format!("'{val}'"),
+        Some(_) => format!("\"{}\"", val.replace('"', "\\\"")),
+        None if needs_quotes => format!("\"{}\"", val.replace('"', "\\\"")),
+        None => val.to_string(),
     }
 }
 
@@ -275,5 +357,44 @@ mod tests {
         assert!(create_env_from_example(&ex.to_string_lossy()).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    const TRICKY: &str = "# Server\r\nPORT=3000 # porta locale\r\nexport NAME='it''s'\r\nGREETING=\"ciao \\\"mondo\\\"\"\r\nCOLOR='#fff'\r\nPRIVATE_KEY=\"-----BEGIN KEY-----\r\nabc==\r\n-----END KEY-----\"\r\nURL=https://x.dev/#anchor\r\nEMPTY=\r\n";
+
+    #[test]
+    fn saving_without_changes_leaves_the_file_identical() {
+        let entries = parse_env_content(TRICKY);
+        assert_eq!(merge_env_content(TRICKY, &entries), TRICKY);
+    }
+
+    #[test]
+    fn reads_quotes_comments_and_multiline_values() {
+        let entries = parse_env_content(TRICKY);
+        let get = |k: &str| entries.iter().find(|e| e.key == k).unwrap().value.as_str();
+        assert_eq!(get("PORT"), "3000");
+        assert_eq!(get("GREETING"), "ciao \"mondo\"");
+        assert_eq!(get("COLOR"), "#fff");
+        assert_eq!(get("PRIVATE_KEY"), "-----BEGIN KEY-----\nabc==\n-----END KEY-----");
+        assert_eq!(get("URL"), "https://x.dev/#anchor");
+        assert_eq!(get("EMPTY"), "");
+        assert_eq!(entries.len(), 7);
+    }
+
+    #[test]
+    fn edits_only_the_changed_key() {
+        let mut entries = parse_env_content(TRICKY);
+        entries.iter_mut().find(|e| e.key == "PORT").unwrap().value = "8080".into();
+        entries.iter_mut().find(|e| e.key == "GREETING").unwrap().value = "un \"altro\"".into();
+        entries.retain(|e| e.key != "COLOR");
+        entries.push(EnvEntry { key: "NEW".into(), value: "a b".into(), line_number: 0, is_secret: false });
+        let out = merge_env_content(TRICKY, &entries);
+        let expected = TRICKY
+            .replace("PORT=3000 #", "PORT=8080 #")
+            .replace("GREETING=\"ciao \\\"mondo\\\"\"", "GREETING=\"un \\\"altro\\\"\"")
+            .replace("COLOR='#fff'\r\n", "")
+            + "NEW=\"a b\"\r\n";
+        assert_eq!(out, expected);
+        // A second round trip must be stable: no backslashes piling up.
+        assert_eq!(merge_env_content(&out, &parse_env_content(&out)), out);
     }
 }

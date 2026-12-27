@@ -25,6 +25,9 @@ pub struct GitInfo {
 pub struct GitFileChange {
     pub status: String,
     pub path: String,
+    /// Previous path, for renames.
+    #[serde(default)]
+    pub orig_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +70,53 @@ pub struct ProjectInfo {
     pub has_env: bool,
 }
 
+/// Base `git` invocation: readable (unquoted) non-ASCII paths, and never a hidden credential prompt
+/// waiting forever on a terminal nobody can see.
+pub(crate) fn git_cmd() -> std::process::Command {
+    let mut cmd = command_no_window("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0").args(["-c", "core.quotepath=off"]);
+    cmd
+}
+
+struct StatusEntry {
+    index: char,
+    worktree: char,
+    path: String,
+    orig_path: Option<String>,
+}
+
+/// Parses `git status --porcelain -z`. The NUL-separated format is the only one where paths with
+/// spaces, accents or renames come through verbatim.
+fn parse_status_z(raw: &[u8]) -> Vec<StatusEntry> {
+    let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut out = Vec::new();
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        let (index, worktree) = (f[0] as char, f[1] as char);
+        let path = String::from_utf8_lossy(&f[3..]).into_owned();
+        let renamed = matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C');
+        let orig_path = if renamed {
+            fields.next().map(|o| String::from_utf8_lossy(o).into_owned())
+        } else {
+            None
+        };
+        out.push(StatusEntry { index, worktree, path, orig_path });
+    }
+    out
+}
+
+fn read_status(project_path: &str) -> Vec<StatusEntry> {
+    git_cmd()
+        .args(["-C", project_path, "status", "--porcelain", "-z", "--untracked-files=all"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_status_z(&o.stdout))
+        .unwrap_or_default()
+}
+
 fn detect_stacks(dir: &Path) -> Vec<String> {
     let mut stacks = Vec::new();
     let has = |name: &str| dir.join(name).exists();
@@ -101,7 +151,7 @@ fn detect_stacks(dir: &Path) -> Vec<String> {
     if has("src-tauri/tauri.conf.json") {
         stacks.push("Tauri".into());
     }
-    if has("Dockerfile") || has("docker-compose.yml") || has("compose.yaml") {
+    if has("Dockerfile") || has("docker-compose.yml") || has("compose.yaml") || has("compose.yml") {
         stacks.push("Docker".into());
     }
     if let Ok(read) = std::fs::read_dir(dir) {
@@ -136,6 +186,7 @@ fn is_project_dir(dir: &Path) -> bool {
         "Dockerfile",
         "docker-compose.yml",
         "compose.yaml",
+        "compose.yml",
     ];
     if MARKERS.iter().any(|m| dir.join(m).exists()) {
         return true;
@@ -174,7 +225,7 @@ fn read_git_info(dir: &Path) -> GitInfo {
     let mut ahead = 0usize;
     let mut behind = 0usize;
 
-    if let Ok(out) = command_no_window("git")
+    if let Ok(out) = git_cmd()
         .args(["-C", &dir.to_string_lossy(), "status", "--porcelain=v2", "--branch"])
         .output()
     {
@@ -184,7 +235,7 @@ fn read_git_info(dir: &Path) -> GitInfo {
         }
     }
 
-    let stash_count = command_no_window("git")
+    let stash_count = git_cmd()
         .args(["-C", &dir.to_string_lossy(), "stash", "list"])
         .output()
         .ok()
@@ -197,23 +248,23 @@ fn read_git_info(dir: &Path) -> GitInfo {
         })
         .unwrap_or(0);
 
-    let (last_commit_hash, last_commit_msg, last_commit_time) = command_no_window("git")
+    let (last_commit_hash, last_commit_msg, last_commit_time) = git_cmd()
         .args([
             "-C",
             &dir.to_string_lossy(),
             "log",
             "-1",
-            "--format=%h|%s|%ct",
+            "--format=%h%x1f%ct%x1f%s",
         ])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
             let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let mut parts = line.splitn(3, '|');
+            let mut parts = line.splitn(3, '\x1f');
             let hash = parts.next().unwrap_or("").to_string();
-            let msg = parts.next().unwrap_or("").to_string();
             let ts = parts.next().and_then(|s| s.parse::<i64>().ok());
+            let msg = parts.next().unwrap_or("").to_string();
             (hash, msg, ts)
         })
         .unwrap_or_default();
@@ -238,7 +289,7 @@ pub fn get_git_details(project_path: &str) -> Result<GitDetails, String> {
         return Err("Non è un repository Git.".into());
     }
 
-    let branch = command_no_window("git")
+    let branch = git_cmd()
         .args(["-C", project_path, "rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -246,7 +297,7 @@ pub fn get_git_details(project_path: &str) -> Result<GitDetails, String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let branches = command_no_window("git")
+    let branches = git_cmd()
         .args(["-C", project_path, "branch", "--format=%(refname:short)"])
         .output()
         .ok()
@@ -260,25 +311,17 @@ pub fn get_git_details(project_path: &str) -> Result<GitDetails, String> {
         })
         .unwrap_or_default();
 
-    let changes = command_no_window("git")
-        .args(["-C", project_path, "status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| l.len() >= 4)
-                .map(|l| GitFileChange {
-                    status: l[..2].trim().to_string(),
-                    path: l[3..].trim().to_string(),
-                })
-                .take(80)
-                .collect::<Vec<_>>()
+    let changes = read_status(project_path)
+        .into_iter()
+        .take(80)
+        .map(|e| GitFileChange {
+            status: format!("{}{}", e.index, e.worktree).trim().to_string(),
+            path: e.path,
+            orig_path: e.orig_path,
         })
-        .unwrap_or_default();
+        .collect();
 
-    let recent_commits = command_no_window("git")
+    let recent_commits = git_cmd()
         .args([
             "-C",
             project_path,
@@ -309,7 +352,7 @@ pub fn get_git_details(project_path: &str) -> Result<GitDetails, String> {
         })
         .unwrap_or_default();
 
-    let remote_url = command_no_window("git")
+    let remote_url = git_cmd()
         .args(["-C", project_path, "remote", "get-url", "origin"])
         .output()
         .ok()
@@ -346,7 +389,7 @@ pub fn git_quick_action(
         }
         _ => return Err(format!("Azione Git non supportata: {action}")),
     };
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(&args)
         .output()
         .map_err(|e| format!("Git error: {e}"))?;
@@ -572,37 +615,8 @@ pub fn scan_projects(storage: &Storage) -> Vec<ProjectInfo> {
         }
     }
 
-    let mut results: Vec<ProjectInfo> = candidate_paths
-        .into_iter()
-        .map(|p| {
-            let path_str = p.to_string_lossy().to_string();
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path_str.clone());
-            let meta: ProjectMeta = meta_map.get(&path_str).cloned().unwrap_or_default();
-            let last_modified_at = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
-
-            ProjectInfo {
-                name,
-                stacks: detect_stacks(&p),
-                git: read_git_info(&p),
-                scripts: discover_scripts(&p),
-                pinned: meta.pinned,
-                note: meta.note,
-                bookmarks: meta.bookmarks,
-                custom_presets: meta.custom_presets,
-                last_opened_at: meta.last_opened_at,
-                last_modified_at,
-                has_env: has_any_env_file(&p),
-                path: path_str,
-            }
-        })
-        .collect();
+    // Each project costs a few `git` processes (slow to spawn on Windows), so read them in parallel.
+    let mut results = parallel_map(candidate_paths, |p| read_project(p, &meta_map));
 
     results.sort_by(|a, b| {
         b.pinned
@@ -612,6 +626,51 @@ pub fn scan_projects(storage: &Storage) -> Vec<ProjectInfo> {
     });
 
     results
+}
+
+/// Runs `f` over `items` on a few threads, keeping the original order.
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: Vec<T>, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let chunk = items.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+fn read_project(p: &PathBuf, meta_map: &HashMap<String, ProjectMeta>) -> ProjectInfo {
+    let path_str = p.to_string_lossy().to_string();
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_str.clone());
+    let meta: ProjectMeta = meta_map.get(&path_str).cloned().unwrap_or_default();
+    let last_modified_at = std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+
+    ProjectInfo {
+        name,
+        stacks: detect_stacks(p),
+        git: read_git_info(p),
+        scripts: discover_scripts(p),
+        pinned: meta.pinned,
+        note: meta.note,
+        bookmarks: meta.bookmarks,
+        custom_presets: meta.custom_presets,
+        last_opened_at: meta.last_opened_at,
+        last_modified_at,
+        has_env: has_any_env_file(p),
+        path: path_str,
+    }
 }
 
 pub fn update_project_meta(
@@ -1542,7 +1601,7 @@ pub fn get_project_analytics(project_path: &str) -> Result<ProjectAnalytics, Str
     }
 
     if dir.join(".git").exists() {
-        total_commits = command_no_window("git")
+        total_commits = git_cmd()
             .args(["-C", project_path, "rev-list", "--count", "HEAD"])
             .output()
             .ok()
@@ -1550,7 +1609,7 @@ pub fn get_project_analytics(project_path: &str) -> Result<ProjectAnalytics, Str
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
             .unwrap_or(0);
 
-        if let Ok(out) = command_no_window("git")
+        if let Ok(out) = git_cmd()
             .args([
                 "-C",
                 project_path,
@@ -1696,7 +1755,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
     let mut ahead = 0usize;
     let mut behind = 0usize;
 
-    if let Ok(out) = command_no_window("git")
+    if let Ok(out) = git_cmd()
         .args(["-C", project_path, "status", "--porcelain=v2", "--branch"])
         .output()
     {
@@ -1718,44 +1777,27 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
     let mut unstaged = Vec::new();
     let mut untracked = Vec::new();
 
-    if let Ok(out) = command_no_window("git")
-        .args(["-C", project_path, "status", "--porcelain"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let bytes = line.as_bytes();
-                let x = bytes[0] as char;
-                let y = bytes[1] as char;
-                let path = line[3..].trim().to_string();
-                if x == '?' && y == '?' {
-                    untracked.push(GitFileChange {
-                        status: "??".into(),
-                        path,
-                    });
-                } else {
-                    if x != ' ' {
-                        staged.push(GitFileChange {
-                            status: x.to_string(),
-                            path: path.clone(),
-                        });
-                    }
-                    if y != ' ' {
-                        unstaged.push(GitFileChange {
-                            status: y.to_string(),
-                            path,
-                        });
-                    }
-                }
-            }
+    for e in read_status(project_path).into_iter().take(500) {
+        let change = |status: String| GitFileChange {
+            status,
+            path: e.path.clone(),
+            orig_path: e.orig_path.clone(),
+        };
+        if e.index == '?' {
+            untracked.push(change("??".into()));
+            continue;
+        }
+        if e.index != ' ' {
+            staged.push(change(e.index.to_string()));
+        }
+        if e.worktree != ' ' {
+            unstaged.push(change(e.worktree.to_string()));
         }
     }
 
-    let unpushed: HashSet<String> = command_no_window("git")
-        .args(["-C", project_path, "rev-list", "@{u}..HEAD"])
+    let unpushed: HashSet<String> = git_cmd()
+        // Also right for a branch without upstream: anything no remote has is still to be pushed.
+        .args(["-C", project_path, "rev-list", "--max-count=500", "HEAD", "--not", "--remotes"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1769,7 +1811,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
         .unwrap_or_default();
 
     let count = limit.clamp(10, 150).to_string();
-    let log_raw = command_no_window("git")
+    let log_raw = git_cmd()
         .args([
             "-C",
             project_path,
@@ -1784,7 +1826,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
         .map_err(|e| format!("Git log error: {e}"))?;
     let commits = parse_git_graph_log(&String::from_utf8_lossy(&log_raw.stdout), &unpushed);
 
-    let branches = command_no_window("git")
+    let branches = git_cmd()
         .args([
             "-C",
             project_path,
@@ -1824,7 +1866,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
         })
         .unwrap_or_default();
 
-    let tags = command_no_window("git")
+    let tags = git_cmd()
         .args(["-C", project_path, "tag", "--sort=-creatordate"])
         .output()
         .ok()
@@ -1839,7 +1881,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
         })
         .unwrap_or_default();
 
-    let stashes = command_no_window("git")
+    let stashes = git_cmd()
         .args(["-C", project_path, "stash", "list"])
         .output()
         .ok()
@@ -1854,7 +1896,7 @@ pub fn get_git_graph(project_path: &str, limit: usize) -> Result<GitGraphRespons
         })
         .unwrap_or_default();
 
-    let remote_url = command_no_window("git")
+    let remote_url = git_cmd()
         .args(["-C", project_path, "remote", "get-url", "origin"])
         .output()
         .ok()
@@ -1889,7 +1931,7 @@ pub fn get_commit_detail(project_path: &str, hash: &str) -> Result<GitCommitDeta
         return Err("Hash commit non valido.".into());
     }
 
-    let header_out = command_no_window("git")
+    let header_out = git_cmd()
         .args([
             "-C",
             project_path,
@@ -1920,7 +1962,7 @@ pub fn get_commit_detail(project_path: &str, hash: &str) -> Result<GitCommitDeta
         .collect();
 
     let mut status_map: HashMap<String, String> = HashMap::new();
-    if let Ok(ns) = command_no_window("git")
+    if let Ok(ns) = git_cmd()
         .args(["-C", project_path, "show", "--name-status", "--format=", clean_hash])
         .output()
     {
@@ -1934,7 +1976,7 @@ pub fn get_commit_detail(project_path: &str, hash: &str) -> Result<GitCommitDeta
     }
 
     let mut files = Vec::new();
-    if let Ok(num) = command_no_window("git")
+    if let Ok(num) = git_cmd()
         .args(["-C", project_path, "show", "--numstat", "--format=", clean_hash])
         .output()
     {
@@ -1953,7 +1995,7 @@ pub fn get_commit_detail(project_path: &str, hash: &str) -> Result<GitCommitDeta
         }
     }
 
-    let diff_out = command_no_window("git")
+    let diff_out = git_cmd()
         .args(["-C", project_path, "show", "--format=", clean_hash])
         .output()
         .map_err(|e| format!("Git diff error: {e}"))?;
@@ -2006,7 +2048,7 @@ pub fn get_working_diff(
         args.push(fp);
     }
 
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(&args)
         .output()
         .map_err(|e| format!("Git diff error: {e}"))?;
@@ -2052,6 +2094,7 @@ pub fn git_stage_action(
         return Err("Non è un repository Git.".into());
     }
 
+    let rename_source: Option<String>;
     let args: Vec<&str> = match action {
         "stage_all" => vec!["-C", project_path, "add", "-A"],
         "unstage_all" => vec!["-C", project_path, "reset", "HEAD"],
@@ -2063,31 +2106,32 @@ pub fn git_stage_action(
         "unstage_file" => {
             let fp = file_path.filter(|s| !s.trim().is_empty()).ok_or("Specifica un file")?;
             validate_repo_rel_path(project_path, fp)?;
-            vec!["-C", project_path, "reset", "HEAD", "--", fp]
+            rename_source = read_status(project_path)
+                .into_iter()
+                .find(|e| e.path == fp && e.index == 'R')
+                .and_then(|e| e.orig_path);
+            let mut args = vec!["-C", project_path, "reset", "-q", "HEAD", "--", fp];
+            args.extend(rename_source.as_deref());
+            args
         }
         "discard_file" => {
             let fp = file_path.filter(|s| !s.trim().is_empty()).ok_or("Specifica un file")?;
             let abs = validate_repo_rel_path(project_path, fp)?;
-            // If untracked, remove safely
-            let st_out = command_no_window("git")
-                .args(["-C", project_path, "status", "--porcelain", "--", fp])
+            // Git keeps no copy of untracked files, so they go to the system trash, not away for good.
+            let untracked = git_cmd()
+                .args(["-C", project_path, "status", "--porcelain", "-z", "--", fp])
                 .output()
-                .ok();
-            let is_untracked = st_out
-                .map(|o| String::from_utf8_lossy(&o.stdout).starts_with("??"))
-                .unwrap_or(false);
-            if is_untracked {
-                if abs.is_file() {
-                    std::fs::remove_file(&abs).map_err(|e| format!("Rimozione fallita: {e}"))?;
-                    return Ok(format!("Rimosso file untracked: {fp}"));
-                }
+                .is_ok_and(|o| o.stdout.starts_with(b"??"));
+            if untracked && abs.exists() {
+                trash::delete(&abs).map_err(|e| format!("Spostamento nel Cestino fallito: {e}"))?;
+                return Ok(format!("Spostato nel Cestino: {fp}"));
             }
             vec!["-C", project_path, "checkout", "--", fp]
         }
         _ => return Err(format!("Azione stage non supportata: {action}")),
     };
 
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(&args)
         .output()
         .map_err(|e| format!("Git error: {e}"))?;
@@ -2124,7 +2168,7 @@ pub fn git_commit(
     }
 
     if stage_all {
-        let add = command_no_window("git")
+        let add = git_cmd()
             .args(["-C", project_path, "add", "-A"])
             .output()
             .map_err(|e| format!("git add fallito: {e}"))?;
@@ -2133,7 +2177,7 @@ pub fn git_commit(
         }
     }
 
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(["-C", project_path, "commit", "-m", msg])
         .output()
         .map_err(|e| format!("git commit fallito: {e}"))?;
@@ -2161,7 +2205,7 @@ pub fn git_push(
         return Err("Non è un repository Git.".into());
     }
 
-    let branch = command_no_window("git")
+    let branch = git_cmd()
         .args(["-C", project_path, "rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -2179,7 +2223,7 @@ pub fn git_push(
         args.push(branch.clone());
     }
 
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(&args)
         .output()
         .map_err(|e| format!("git push fallito: {e}"))?;
@@ -2223,7 +2267,7 @@ pub fn git_create_branch(
     } else {
         vec!["-C", project_path, "branch", name]
     };
-    let out = command_no_window("git")
+    let out = git_cmd()
         .args(&args)
         .output()
         .map_err(|e| format!("git branch error: {e}"))?;
@@ -2324,5 +2368,54 @@ mod tests {
             .any(|e| e.from == "frontend" && e.to == "crate:demo-server"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_status_with_spaces_accents_and_renames() {
+        let raw = "R  nuovo nome.sql\0vecchio.sql\0 M src/città.rs\0MM both.rs\0?? note libere.txt\0";
+        let list = parse_status_z(raw.as_bytes());
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].path, "nuovo nome.sql");
+        assert_eq!(list[0].orig_path.as_deref(), Some("vecchio.sql"));
+        assert_eq!((list[1].index, list[1].worktree), (' ', 'M'));
+        assert_eq!(list[1].path, "src/città.rs");
+        assert_eq!(list[3].index, '?');
+        assert_eq!(list[3].path, "note libere.txt");
+    }
+
+    #[test]
+    fn stages_unstages_and_reads_a_real_repository() {
+        let dir = std::env::temp_dir().join(format!("devboard-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("vecchio.txt"), "riga uno\nriga due\nriga tre\n").unwrap();
+        git_commit(&path, "feat: uno | due", true).unwrap();
+
+        let info = read_git_info(&dir);
+        assert_eq!(info.last_commit_msg, "feat: uno | due");
+        assert!(info.last_commit_time.is_some());
+
+        let accented = "perché no.txt";
+        std::fs::write(dir.join(accented), "ciao\n").unwrap();
+        git_stage_action(&path, "stage_file", Some(accented)).unwrap();
+        git(&["mv", "vecchio.txt", "nuovo.txt"]);
+        let g = get_git_graph(&path, 20).unwrap();
+        assert!(g.commits[0].is_unpushed, "senza remote ogni commit è da pushare");
+        assert!(g.staged.iter().any(|f| f.path == accented));
+        let renamed = g.staged.iter().find(|f| f.path == "nuovo.txt").unwrap();
+        assert_eq!(renamed.orig_path.as_deref(), Some("vecchio.txt"));
+
+        git_stage_action(&path, "unstage_file", Some(accented)).unwrap();
+        git_stage_action(&path, "unstage_file", Some("nuovo.txt")).unwrap();
+        let g = get_git_graph(&path, 20).unwrap();
+        assert!(g.staged.is_empty(), "{:?}", g.staged);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

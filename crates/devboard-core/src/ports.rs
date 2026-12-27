@@ -307,6 +307,7 @@ pub(crate) fn parse_windows_netstat(output: &str) -> Vec<RawPort> {
     rows
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_linux_ss(output: &str) -> Vec<RawPort> {
     let pid_re = Regex::new(r#"\("([^"]+)",pid=(\d+)"#).unwrap();
     let mut rows = Vec::new();

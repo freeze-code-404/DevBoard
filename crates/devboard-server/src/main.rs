@@ -1,17 +1,18 @@
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    extract::{DefaultBodyLimit, Multipart, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use devboard_core::{
-    cleaner, clipboard,
+    activity, cleaner, clipboard,
     devices::{self, DeployOptions},
     docker, env_inspector, network, os, ports, projects,
     pull_requests::{self, CreatePrRequest},
     storage::{
-        AppSettings, DevBoardBackup, KeyValuePair, ProjectMeta, SavedHttpRequest, ScratchpadTab,
+        AppSettings, CatcherConfig, DevBoardBackup, KeyValuePair, LaunchGroup, ProjectMeta, SavedHttpRequest, ScratchpadTab,
         Snippet,
     },
     telemetry, AppState,
@@ -19,12 +20,38 @@ use devboard_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::SocketAddr;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 fn err_resp(msg: String) -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+}
+
+/// This API runs commands and reads secrets, so a web page open in the browser must not be able to
+/// reach it. `Host` must be the loopback address (defeats DNS rebinding) and, when the browser says
+/// where the request comes from, it must be DevBoard's own page or its Vite dev server.
+fn is_trusted_request(headers: &HeaderMap, port: u16) -> bool {
+    let get = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let own = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let vite = ["127.0.0.1:5173", "localhost:5173"];
+    let known = |host: &str| own.iter().any(|h| h == host) || vite.contains(&host);
+
+    if !get(header::HOST.as_str()).is_some_and(known) {
+        return false;
+    }
+    if let Some(origin) = get(header::ORIGIN.as_str()) {
+        return origin.strip_prefix("http://").is_some_and(known);
+    }
+    // Navigations and <img>/<script> tags carry no Origin, but browsers do send this one.
+    !matches!(get("sec-fetch-site"), Some("cross-site" | "same-site"))
+}
+
+async fn guard(State(port): State<u16>, req: Request, next: Next) -> Response {
+    if is_trusted_request(req.headers(), port) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, Json(json!({ "error": "Origine non autorizzata." }))).into_response()
+    }
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -497,6 +524,121 @@ async fn stop_task(
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => err_resp(e),
     }
+}
+
+#[derive(Deserialize)]
+struct TaskInputReq {
+    id: String,
+    text: String,
+}
+
+async fn task_input(
+    State(state): State<AppState>,
+    Json(req): Json<TaskInputReq>,
+) -> impl IntoResponse {
+    match state.runner.send_input(&req.id, &req.text) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+// Launch groups
+async fn get_launch_groups(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.storage.load_launch_groups())
+}
+
+async fn save_launch_groups(
+    State(state): State<AppState>,
+    Json(groups): Json<Vec<LaunchGroup>>,
+) -> impl IntoResponse {
+    match state.storage.save_launch_groups(&groups) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::to_value(groups).unwrap())),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn list_launch_runs(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.launches.list())
+}
+
+async fn start_launch_group(
+    State(state): State<AppState>,
+    Json(req): Json<TaskIdReq>,
+) -> impl IntoResponse {
+    let group = state.storage.load_launch_groups().into_iter().find(|g| g.id == req.id);
+    match group
+        .ok_or("Gruppo non trovato.".to_string())
+        .and_then(|g| state.launches.start(&state.runner, g))
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn stop_launch_group(
+    State(state): State<AppState>,
+    Json(req): Json<TaskIdReq>,
+) -> impl IntoResponse {
+    Json(json!({ "stopped": state.launches.stop(&state.runner, &req.id) }))
+}
+
+// Activity log
+#[derive(Deserialize)]
+struct ActivityQuery {
+    days: u32,
+    only_mine: bool,
+}
+
+async fn get_activity(
+    State(state): State<AppState>,
+    Query(q): Query<ActivityQuery>,
+) -> impl IntoResponse {
+    let report = tokio::task::spawn_blocking(move || {
+        activity::collect_activity(&state.storage, q.days, q.only_mine)
+    })
+    .await
+    .unwrap();
+    Json(report)
+}
+
+// Webhook catcher & mock server
+async fn catcher_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.catcher.status())
+}
+
+async fn catcher_config(
+    State(state): State<AppState>,
+    Json(config): Json<CatcherConfig>,
+) -> impl IntoResponse {
+    match state.storage.save_catcher_config(&config) {
+        Ok(()) => {
+            state.catcher.set_config(config);
+            (StatusCode::OK, Json(serde_json::to_value(state.catcher.status()).unwrap()))
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn catcher_action(
+    State(state): State<AppState>,
+    Json(req): Json<CatcherActionReq>,
+) -> impl IntoResponse {
+    match req.action.as_str() {
+        "start" => {
+            if let Err(e) = state.catcher.start().await {
+                return err_resp(e);
+            }
+        }
+        "stop" => state.catcher.stop().await,
+        "clear" => state.catcher.clear(),
+        _ => return err_resp(format!("Azione non supportata: {}", req.action)),
+    }
+    (StatusCode::OK, Json(serde_json::to_value(state.catcher.status()).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct CatcherActionReq {
+    action: String,
 }
 
 async fn clear_task(
@@ -1087,11 +1229,11 @@ struct StartupBanner {
 async fn main() {
     tracing_subscriber::fmt::init();
     let state = AppState::new();
-
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let runner = state.runner.clone();
+    let port: u16 = std::env::var("DEVBOARD_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(47890);
 
     let api = Router::new()
         .route("/health", get(health))
@@ -1127,6 +1269,15 @@ async fn main() {
         .route("/tasks/logs", get(task_logs))
         .route("/tasks/stop", post(stop_task))
         .route("/tasks/clear", post(clear_task))
+        .route("/tasks/input", post(task_input))
+        .route("/launch/groups", get(get_launch_groups).post(save_launch_groups))
+        .route("/launch/runs", get(list_launch_runs))
+        .route("/launch/start", post(start_launch_group))
+        .route("/launch/stop", post(stop_launch_group))
+        .route("/activity", get(get_activity))
+        .route("/catcher", get(catcher_status))
+        .route("/catcher/config", post(catcher_config))
+        .route("/catcher/action", post(catcher_action))
         .route("/devices", get(list_devices))
         .route("/devices/restart-adb", post(restart_adb))
         .route("/devices/inspect", post(inspect_target))
@@ -1165,16 +1316,13 @@ async fn main() {
         .route("/docker/action", post(docker_action))
         .with_state(state);
 
-    let mut app = Router::new().nest("/api", api).layer(cors);
+    let api = api.layer(middleware::from_fn_with_state(port, guard));
+    let mut app = Router::new().nest("/api", api);
     let dist_path = std::path::PathBuf::from("dist");
     if dist_path.is_dir() {
         app = app.fallback_service(ServeDir::new(dist_path));
     }
 
-    let port: u16 = std::env::var("DEVBOARD_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(47890);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let banner = StartupBanner {
         url: format!("http://{addr}"),
@@ -1184,5 +1332,33 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind DevBoard server port");
-    axum::serve(listener, app).await.expect("Server error");
+    tokio::select! {
+        res = async { axum::serve(listener, app).await } => res.expect("Server error"),
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    runner.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect()
+    }
+
+    #[test]
+    fn only_devboard_pages_reach_the_api() {
+        let ok = |h: &[(&'static str, &'static str)]| is_trusted_request(&headers(h), 47890);
+        let host = ("host", "127.0.0.1:47890");
+        assert!(ok(&[host]));
+        assert!(ok(&[host, ("origin", "http://localhost:47890")]));
+        assert!(ok(&[host, ("origin", "http://127.0.0.1:5173")]));
+        assert!(!ok(&[host, ("origin", "https://evil.example")]));
+        assert!(!ok(&[host, ("origin", "http://localhost:3000")]));
+        assert!(!ok(&[host, ("origin", "null")]));
+        assert!(!ok(&[host, ("sec-fetch-site", "cross-site")]));
+        assert!(!ok(&[("host", "evil.example:47890")]));
+        assert!(!ok(&[]));
+    }
 }

@@ -1,5 +1,5 @@
 use crate::os::{command_no_window, find_executable, tokio_command_no_window};
-use crate::projects::{git_push, truncate_utf8, GitCommitBrief, GitDiffFileStat};
+use crate::projects::{git_cmd, git_push, truncate_utf8, GitCommitBrief, GitDiffFileStat};
 use crate::storage::Storage;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,7 @@ fn is_gh_authenticated(gh: &PathBuf) -> bool {
 }
 
 fn read_git_repo_context(project_path: &str) -> (Option<String>, String, String, Vec<String>) {
-    let remote_url = command_no_window("git")
+    let remote_url = git_cmd()
         .args(["-C", project_path, "remote", "get-url", "origin"])
         .output()
         .ok()
@@ -136,7 +136,7 @@ fn read_git_repo_context(project_path: &str) -> (Option<String>, String, String,
         .unwrap_or_default();
     let slug = parse_github_remote(&remote_url).map(|(o, r)| format!("{o}/{r}"));
 
-    let current_branch = command_no_window("git")
+    let current_branch = git_cmd()
         .args(["-C", project_path, "rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -144,7 +144,7 @@ fn read_git_repo_context(project_path: &str) -> (Option<String>, String, String,
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let local_branches = command_no_window("git")
+    let local_branches = git_cmd()
         .args(["-C", project_path, "branch", "--format=%(refname:short)"])
         .output()
         .ok()
@@ -158,7 +158,7 @@ fn read_git_repo_context(project_path: &str) -> (Option<String>, String, String,
         })
         .unwrap_or_default();
 
-    let default_branch = command_no_window("git")
+    let default_branch = git_cmd()
         .args(["-C", project_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .output()
         .ok()
@@ -933,7 +933,7 @@ pub async fn pr_action(
         }
         // Pure git fallback without gh CLI!
         let local_branch = format!("pr-{number}");
-        let fetch = tokio_command_no_window("git")
+        let fetch = tokio::process::Command::from(git_cmd())
             .args(["-C", project_path, "fetch", "origin", &format!("pull/{number}/head:{local_branch}")])
             .output()
             .await
@@ -941,7 +941,7 @@ pub async fn pr_action(
         if !fetch.status.success() {
             return Err(String::from_utf8_lossy(&fetch.stderr).trim().to_string());
         }
-        let co = tokio_command_no_window("git")
+        let co = tokio::process::Command::from(git_cmd())
             .args(["-C", project_path, "checkout", &local_branch])
             .output()
             .await

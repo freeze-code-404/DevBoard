@@ -59,14 +59,19 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
   const [preview, setPreview] = useState(false);
   const [clipFilter, setClipFilter] = useState("all");
   const saveTimer = useRef<number | null>(null);
+  const pendingSave = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setLocalTabs(tabs);
   }, [tabs]);
 
   useEffect(() => {
+    // Leaving the module right after typing must not lose the last words: write them now.
+    const flush = () => pendingSave.current?.();
+    window.addEventListener("beforeunload", flush);
     return () => {
-      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      window.removeEventListener("beforeunload", flush);
+      flush();
     };
   }, []);
 
@@ -78,9 +83,12 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
 
   const scheduleSave = (nextTabs: ScratchpadTab[]) => {
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(() => {
+    pendingSave.current = () => {
+      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      pendingSave.current = null;
       onSaveTabs(nextTabs);
-    }, 350);
+    };
+    saveTimer.current = window.setTimeout(() => pendingSave.current?.(), 350);
   };
 
   const updateActive = (patch: Partial<ScratchpadTab>) => {
@@ -103,6 +111,7 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
     const next = [...localTabs, newTab];
     setLocalTabs(next);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    pendingSave.current = null;
     onSaveTabs(next);
     setActiveId(newTab.id);
   };
@@ -112,6 +121,7 @@ export const ScratchpadView: React.FC<ScratchpadViewProps> = ({
     const next = localTabs.filter((t) => t.id !== id);
     setLocalTabs(next);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    pendingSave.current = null;
     onSaveTabs(next);
     if (activeId === id) setActiveId(next[0].id);
   };

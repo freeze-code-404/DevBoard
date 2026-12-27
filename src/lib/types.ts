@@ -8,6 +8,7 @@ export type ModuleId =
   | "env"
   | "scratchpad"
   | "cleaner"
+  | "launch"
   | "settings";
 
 export interface OsInfo {
@@ -45,6 +46,8 @@ export interface AppSettings {
   clipboard_paused: boolean;
   mask_env_by_default: boolean;
   github_token?: string;
+  /** System-wide hotkey (desktop only, empty = disabled). */
+  global_shortcut?: string;
 }
 
 export interface Bookmark {
@@ -84,6 +87,7 @@ export interface GitInfo {
 export interface GitFileChange {
   status: string;
   path: string;
+  orig_path?: string | null;
 }
 
 export interface GitCommitBrief {
@@ -373,6 +377,7 @@ export interface TaskSummary {
   ended_at: number | null;
   line_count: number;
   pid: number | null;
+  group_id?: string | null;
 }
 
 export interface TaskLogsResponse {
@@ -697,4 +702,90 @@ export interface ToastMessage {
   id: string;
   kind: "success" | "error" | "info";
   text: string;
+}
+
+export interface LaunchStep {
+  id: string;
+  label: string;
+  command: string;
+  cwd: string;
+  /** What to wait for before starting the next step. */
+  wait: "none" | "port" | "exit";
+  port?: number | null;
+}
+
+export interface LaunchGroup {
+  id: string;
+  name: string;
+  steps: LaunchStep[];
+  updated_at: number;
+}
+
+export interface LaunchRun {
+  group_id: string;
+  state: "launching" | "ready" | "failed" | "stopped";
+  step: number;
+  message: string;
+}
+
+export interface ActivityCommit {
+  hash: string;
+  message: string;
+  author: string;
+  timestamp: number;
+}
+
+export interface ActivityProject {
+  name: string;
+  path: string;
+  branch: string;
+  note: string;
+  commits: ActivityCommit[];
+  changed_files: number;
+  ahead: number;
+  stash_count: number;
+}
+
+export interface ActivityReport {
+  since: number;
+  projects: ActivityProject[];
+}
+
+export interface MockRule {
+  id: string;
+  enabled: boolean;
+  method: string;
+  path: string;
+  status: number;
+  content_type: string;
+  body: string;
+  delay_ms: number;
+}
+
+export interface CatcherConfig {
+  port: number;
+  cors: boolean;
+  rules: MockRule[];
+}
+
+export interface CapturedRequest {
+  id: string;
+  timestamp_ms: number;
+  method: string;
+  path: string;
+  query: string;
+  headers: [string, string][];
+  body: string;
+  body_size: number;
+  body_truncated: boolean;
+  body_binary: boolean;
+  status: number;
+  matched_rule: string | null;
+}
+
+export interface CatcherStatus {
+  running: boolean;
+  port: number;
+  config: CatcherConfig;
+  requests: CapturedRequest[];
 }

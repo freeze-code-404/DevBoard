@@ -9,6 +9,7 @@ import {
   KeyRound,
   StickyNote,
   HardDrive,
+  Rocket,
   Settings,
 } from "lucide-react";
 import type { ModuleId } from "../lib/types";
@@ -32,6 +33,7 @@ const MAIN_ITEMS: { id: ModuleId; icon: React.ComponentType<{ size?: number }>; 
   { id: "env", icon: KeyRound, shortcut: "Ctrl+7" },
   { id: "scratchpad", icon: StickyNote, shortcut: "Ctrl+8" },
   { id: "cleaner", icon: HardDrive, shortcut: "Ctrl+9" },
+  { id: "launch", icon: Rocket, shortcut: "Ctrl+0" },
 ];
 
 export const ActivityBar: React.FC<ActivityBarProps> = ({

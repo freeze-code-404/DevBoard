@@ -1,4 +1,6 @@
 use devboard_core::{
+    activity::{self, ActivityReport},
+    catcher::CatcherStatus,
     cleaner::{self, ArtifactEntry, TrashResult},
     clipboard,
     devices::{
@@ -7,6 +9,7 @@ use devboard_core::{
     },
     docker::{self, DockerStatus},
     env_inspector::{self, EnvDiffResult, EnvEntry, EnvFileInfo},
+    launch::LaunchRun,
     network::{self, DnsLookupResult, HttpResponseResult, TcpCheckResult, TlsCertResult},
     os::{self, BrowseResult, OsInfo},
     ports::{self, PortEntry},
@@ -14,42 +17,48 @@ use devboard_core::{
     pull_requests::{self, CreatePrRequest, PrCenterStatus, PullRequestDetail, PullRequestSummary},
     runner::{TaskLogsResponse, TaskSummary},
     storage::{
-        AppSettings, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore, KeyValuePair,
+        AppSettings, CatcherConfig, ClipboardEntry, DeployHistoryEntry, DevBoardBackup, HttpStore,
+        KeyValuePair, LaunchGroup,
         ProjectMeta, SavedHttpRequest, ScratchpadTab, Snippet,
     },
     telemetry::{self, TelemetrySnapshot},
     AppState,
 };
-use tauri::State;
+use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-#[tauri::command]
+// Plain (non-async) functions below are declared `command(async)`: a bare `#[tauri::command]` would
+// run them on the main thread, freezing the window and, worse, outside the Tokio runtime, where
+// spawning a process panics and takes the whole app down.
+
+#[tauri::command(async)]
 fn get_os_info() -> OsInfo {
     os::get_os_info()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_in_ide(state: State<'_, AppState>, path: String, cmd: Option<String>) -> Result<(), String> {
     let ide = cmd.unwrap_or_else(|| state.storage.load_settings().preferred_ide);
     os::open_in_ide(&path, &ide)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_in_terminal(state: State<'_, AppState>, path: String, cmd: Option<String>) -> Result<(), String> {
     let term = cmd.unwrap_or_else(|| state.storage.load_settings().preferred_terminal);
     os::open_in_terminal(&path, &term)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_in_explorer(path: String) -> Result<(), String> {
     os::open_in_file_manager(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_external_url(url: String) -> Result<(), String> {
     os::open_external_url(&url)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn browse_directory(
     path: Option<String>,
     dirs_only: bool,
@@ -58,23 +67,23 @@ fn browse_directory(
     os::browse_directory(path.as_deref(), dirs_only, &extensions)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state.storage.load_settings()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
     state.storage.save_settings(&settings)?;
     Ok(settings)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_backup(state: State<'_, AppState>) -> DevBoardBackup {
     state.storage.export_backup()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_backup(state: State<'_, AppState>, backup: DevBoardBackup) -> Result<(), String> {
     state.storage.import_backup(&backup)
 }
@@ -108,7 +117,7 @@ async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo>, S
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_project_meta(
     state: State<'_, AppState>,
     path: String,
@@ -251,7 +260,7 @@ async fn pr_action(
     pull_requests::pr_action(&state.storage, &path, number, &action, body.as_deref()).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn start_task(
     state: State<'_, AppState>,
     label: String,
@@ -261,12 +270,12 @@ fn start_task(
     state.runner.start_command(label, command, cwd)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_tasks(state: State<'_, AppState>) -> Vec<TaskSummary> {
     state.runner.list_tasks()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_task_logs(
     state: State<'_, AppState>,
     id: String,
@@ -275,14 +284,103 @@ fn get_task_logs(
     state.runner.get_task_logs(&id, since_seq)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.runner.stop_task(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.runner.clear_task(&id)
+}
+
+#[tauri::command(async)]
+fn send_task_input(state: State<'_, AppState>, id: String, text: String) -> Result<(), String> {
+    state.runner.send_input(&id, &text)
+}
+
+#[tauri::command(async)]
+fn get_launch_groups(state: State<'_, AppState>) -> Vec<LaunchGroup> {
+    state.storage.load_launch_groups()
+}
+
+#[tauri::command(async)]
+fn save_launch_groups(
+    state: State<'_, AppState>,
+    groups: Vec<LaunchGroup>,
+) -> Result<Vec<LaunchGroup>, String> {
+    state.storage.save_launch_groups(&groups)?;
+    Ok(groups)
+}
+
+#[tauri::command(async)]
+fn list_launch_runs(state: State<'_, AppState>) -> Vec<LaunchRun> {
+    state.launches.list()
+}
+
+#[tauri::command(async)]
+fn start_launch_group(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let group = state
+        .storage
+        .load_launch_groups()
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or("Gruppo non trovato.")?;
+    state.launches.start(&state.runner, group)
+}
+
+#[tauri::command(async)]
+fn stop_launch_group(state: State<'_, AppState>, id: String) -> usize {
+    state.launches.stop(&state.runner, &id)
+}
+
+#[tauri::command]
+async fn get_activity(
+    state: State<'_, AppState>,
+    days: u32,
+    only_mine: bool,
+) -> Result<ActivityReport, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || activity::collect_activity(&storage, days, only_mine))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn catcher_status(state: State<'_, AppState>) -> CatcherStatus {
+    state.catcher.status()
+}
+
+#[tauri::command(async)]
+fn save_catcher_config(
+    state: State<'_, AppState>,
+    config: CatcherConfig,
+) -> Result<CatcherStatus, String> {
+    state.storage.save_catcher_config(&config)?;
+    state.catcher.set_config(config);
+    Ok(state.catcher.status())
+}
+
+#[tauri::command]
+async fn catcher_action(
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<CatcherStatus, String> {
+    match action.as_str() {
+        "start" => {
+            state.catcher.start().await?;
+        }
+        "stop" => state.catcher.stop().await,
+        "clear" => state.catcher.clear(),
+        _ => return Err(format!("Azione non supportata: {action}")),
+    }
+    Ok(state.catcher.status())
+}
+
+/// Registers the system-wide hotkey, replacing the previous one. Empty text disables it.
+#[tauri::command(async)]
+fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<(), String> {
+    register_global_shortcut(&app, &shortcut)
 }
 
 #[tauri::command]
@@ -322,7 +420,7 @@ async fn check_deploy_compatibility(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn deploy_target(
     state: State<'_, AppState>,
     serial: String,
@@ -333,12 +431,12 @@ fn deploy_target(
     devices::deploy_target(&state.storage, &state.runner, &adb, serial, target_path, options)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_deploy_history(state: State<'_, AppState>) -> Vec<DeployHistoryEntry> {
     state.storage.load_deploy_history()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_reverse_ports(
     state: State<'_, AppState>,
     serial: String,
@@ -347,7 +445,7 @@ fn list_reverse_ports(
     devices::list_reverse_ports(&adb, &serial)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_reverse_port(
     state: State<'_, AppState>,
     serial: String,
@@ -358,7 +456,7 @@ fn add_reverse_port(
     devices::add_reverse_port(&adb, &serial, device_port, host_port)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_reverse_port(
     state: State<'_, AppState>,
     serial: String,
@@ -389,7 +487,7 @@ async fn get_logcat(
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_logcat(state: State<'_, AppState>, serial: String) -> Result<String, String> {
     let adb = state.storage.load_settings().adb_path;
     devices::clear_logcat(&adb, &serial)
@@ -407,7 +505,7 @@ async fn list_packages(
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn package_action(
     state: State<'_, AppState>,
     serial: String,
@@ -430,7 +528,7 @@ async fn take_screenshot(
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn device_action(
     state: State<'_, AppState>,
     serial: Option<String>,
@@ -456,23 +554,23 @@ fn device_action(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_snippets(state: State<'_, AppState>) -> Vec<Snippet> {
     state.storage.load_snippets()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_snippets(state: State<'_, AppState>, items: Vec<Snippet>) -> Result<Vec<Snippet>, String> {
     state.storage.save_snippets(&items)?;
     Ok(items)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_scratchpads(state: State<'_, AppState>) -> Vec<ScratchpadTab> {
     state.storage.load_scratchpads()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_scratchpads(
     state: State<'_, AppState>,
     tabs: Vec<ScratchpadTab>,
@@ -481,7 +579,7 @@ fn save_scratchpads(
     Ok(tabs)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_clipboard_state(state: State<'_, AppState>) -> serde_json::Value {
     let cur = clipboard::read_system_clipboard();
     if let Some(txt) = &cur {
@@ -493,7 +591,7 @@ fn get_clipboard_state(state: State<'_, AppState>) -> serde_json::Value {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clipboard_action(
     state: State<'_, AppState>,
     action: String,
@@ -517,12 +615,12 @@ fn clipboard_action(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_http_store(state: State<'_, AppState>) -> HttpStore {
     state.storage.load_http_store()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_http_saved(
     state: State<'_, AppState>,
     saved: Vec<SavedHttpRequest>,
@@ -533,7 +631,7 @@ fn save_http_saved(
     Ok(store)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_http_env_vars(
     state: State<'_, AppState>,
     env_vars: Vec<KeyValuePair>,
@@ -544,7 +642,7 @@ fn save_http_env_vars(
     Ok(store)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_http_history(state: State<'_, AppState>) -> Result<HttpStore, String> {
     let mut store = state.storage.load_http_store();
     store.history.clear();
@@ -580,27 +678,27 @@ async fn inspect_tls_cert(host: String, port: u16) -> Result<TlsCertResult, Stri
     Ok(network::inspect_tls_cert(&host, port).await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_env_files(project_path: String) -> Vec<EnvFileInfo> {
     env_inspector::list_env_files(&project_path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_env_file(path: String) -> Result<Vec<EnvEntry>, String> {
     env_inspector::read_env_file(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn write_env_file(path: String, entries: Vec<EnvEntry>) -> Result<(), String> {
     env_inspector::write_env_file(&path, &entries)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn diff_env_files(env_path: String, example_path: String) -> Result<EnvDiffResult, String> {
     env_inspector::diff_env_files(&env_path, &example_path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_env_from_example(example_path: String) -> Result<String, String> {
     env_inspector::create_env_from_example(&example_path)
 }
@@ -631,7 +729,7 @@ async fn list_docker_containers() -> Result<DockerStatus, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn docker_action(id: String, action: String, tail: Option<usize>) -> Result<String, String> {
     if action == "logs" {
         docker::container_logs(&id, tail.unwrap_or(150))
@@ -640,9 +738,44 @@ fn docker_action(id: String, action: String, tail: Option<usize>) -> Result<Stri
     }
 }
 
+fn register_global_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
+    let shortcuts = app.global_shortcut();
+    shortcuts.unregister_all().map_err(|e| e.to_string())?;
+    let shortcut = shortcut.trim();
+    if shortcut.is_empty() {
+        return Ok(());
+    }
+    shortcuts
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state == ShortcutState::Pressed {
+                toggle_main_window(app);
+            }
+        })
+        .map_err(|e| format!("Scorciatoia globale “{shortcut}” non disponibile: {e}"))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Minimised rather than hidden: without a tray icon a hidden window could be hard to get back.
+fn toggle_main_window(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(w) if w.is_focused().unwrap_or(false) => {
+            let _ = w.minimize();
+        }
+        _ => show_main_window(app),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = AppState::new();
+    let runner = app_state.runner.clone();
     let cb_storage = app_state.storage.clone();
 
     std::thread::spawn(move || {
@@ -662,6 +795,9 @@ pub fn run() {
     });
 
     tauri::Builder::default()
+        // Must come first. Two copies running at once would overwrite each other's JSON files.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main_window(app)))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -700,6 +836,17 @@ pub fn run() {
             get_task_logs,
             stop_task,
             clear_task,
+            send_task_input,
+            get_launch_groups,
+            save_launch_groups,
+            list_launch_runs,
+            start_launch_group,
+            stop_launch_group,
+            get_activity,
+            catcher_status,
+            save_catcher_config,
+            catcher_action,
+            set_global_shortcut,
             list_devices,
             restart_adb,
             inspect_deploy_target,
@@ -740,6 +887,18 @@ pub fn run() {
             list_docker_containers,
             docker_action
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DevBoard");
+        .setup(|app| {
+            let shortcut = app.state::<AppState>().storage.load_settings().global_shortcut;
+            if let Err(e) = register_global_shortcut(app.handle(), &shortcut) {
+                eprintln!("{e}");
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while running DevBoard")
+        .run(move |_, event| {
+            if let RunEvent::Exit = event {
+                runner.shutdown();
+            }
+        });
 }

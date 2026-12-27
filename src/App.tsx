@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Titlebar } from "./components/Titlebar";
 import { ActivityBar } from "./components/ActivityBar";
 import { StatusBar } from "./components/StatusBar";
@@ -12,10 +12,11 @@ import { PortsView } from "./modules/PortsView";
 import { DeviceLabView } from "./modules/DeviceLabView";
 import { ToolboxView } from "./modules/ToolboxView";
 import { CommandBookView } from "./modules/CommandBookView";
-import { HttpInspectorView } from "./modules/HttpInspectorView";
+import { HttpInspectorView, type HttpMode } from "./modules/HttpInspectorView";
 import { EnvInspectorView } from "./modules/EnvInspectorView";
 import { ScratchpadView } from "./modules/ScratchpadView";
 import { CleanerDockerView } from "./modules/CleanerDockerView";
+import { LaunchView, type LaunchTab } from "./modules/LaunchView";
 import { SettingsView } from "./modules/SettingsView";
 import { backend, isTauri } from "./lib/backend";
 import {
@@ -27,6 +28,7 @@ import type {
   AdbStatus,
   AppSettings,
   ClipboardEntry,
+  LaunchGroup,
   ModuleId,
   OsInfo,
   PortEntry,
@@ -48,6 +50,7 @@ const MODULE_ORDER: ModuleId[] = [
   "env",
   "scratchpad",
   "cleaner",
+  "launch",
 ];
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -83,12 +86,19 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [launchGroups, setLaunchGroups] = useState<LaunchGroup[]>([]);
+  const [launchTab, setLaunchTab] = useState<LaunchTab>("groups");
+  /** Number of processes that would be stopped by closing the window; null = nothing to confirm. */
+  const [closePrompt, setClosePrompt] = useState<number | null>(null);
+  /** Until the real settings arrive, the ones in memory are defaults and must never be saved. */
+  const settingsLoaded = useRef(false);
 
   // Cross-module navigation handoffs
   const [toolboxSubTool, setToolboxSubTool] = useState<ToolboxSubId>("format");
   const [toolboxPayload, setToolboxPayload] = useState<string | null>(null);
   const [httpIncomingUrl, setHttpIncomingUrl] = useState<string | null>(null);
   const [httpIncomingCurl, setHttpIncomingCurl] = useState<string | null>(null);
+  const [httpIncomingMode, setHttpIncomingMode] = useState<HttpMode | null>(null);
   const [envIncomingProject, setEnvIncomingProject] = useState<string | null>(null);
   const [deviceIncomingPath, setDeviceIncomingPath] = useState<string | null>(null);
   const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab | null>(null);
@@ -165,29 +175,75 @@ export default function App() {
 
   // Initial bootstrap
   useEffect(() => {
-    (async () => {
-      try {
-        const [os, s, projs, snips, pads] = await Promise.all([
-          backend.getOsInfo(),
-          backend.getSettings(),
-          backend.listProjects(),
-          backend.getSnippets(),
-          backend.getScratchpads(),
-        ]);
-        setOsInfo(os);
-        setSettings(s);
-        setProjects(projs);
-        setSnippets(snips);
-        setScratchpads(pads);
-      } catch (e) {
-        toast("error", `Connessione backend non riuscita: ${String(e)}`);
-      }
-      refreshPorts();
-      refreshDevices();
-      refreshClipboard();
-      refreshTasks();
-    })();
+    // Loaded independently: a slow or failing part must not leave the others empty.
+    const load = <T,>(what: string, request: Promise<T>, apply: (value: T) => void) =>
+      request.then(apply).catch((e) => toast("error", `${what}: ${String(e)}`));
+
+    load("Impostazioni non caricate", backend.getSettings(), (s) => {
+      setSettings(s);
+      settingsLoaded.current = true;
+    });
+    load("Informazioni di sistema", backend.getOsInfo(), setOsInfo);
+    load("Progetti non caricati", backend.listProjects(), setProjects);
+    load("Comandi non caricati", backend.getSnippets(), setSnippets);
+    load("Note non caricate", backend.getScratchpads(), setScratchpads);
+    load("Gruppi di avvio non caricati", backend.getLaunchGroups(), setLaunchGroups);
+    refreshPorts();
+    refreshDevices();
+    refreshClipboard();
+    refreshTasks();
   }, []);
+
+  // Closing the app stops the processes it started: ask first when there are any.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    (async () => {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const unlisten = await getCurrentWindow().onCloseRequested(async (event) => {
+        const running = await backend
+          .listTasks()
+          .then((list) => list.filter((t) => t.status === "running").length)
+          .catch(() => 0);
+        if (running > 0) {
+          event.preventDefault();
+          setClosePrompt(running);
+        }
+      });
+      if (cancelled) unlisten();
+      else dispose = unlisten;
+    })();
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
+  // Launch groups are edited in place; the write to disk follows shortly after.
+  const pendingGroups = useRef<LaunchGroup[] | null>(null);
+  const groupsTimer = useRef<number | null>(null);
+
+  const flushLaunchGroups = useCallback(async () => {
+    if (groupsTimer.current) window.clearTimeout(groupsTimer.current);
+    const next = pendingGroups.current;
+    if (!next) return;
+    pendingGroups.current = null;
+    await backend.saveLaunchGroups(next);
+  }, []);
+
+  const changeLaunchGroups = useCallback(
+    (next: LaunchGroup[]) => {
+      setLaunchGroups(next);
+      pendingGroups.current = next;
+      if (groupsTimer.current) window.clearTimeout(groupsTimer.current);
+      groupsTimer.current = window.setTimeout(
+        () => flushLaunchGroups().catch((e) => toast("error", String(e))),
+        400
+      );
+    },
+    [flushLaunchGroups, toast]
+  );
 
   // Visibility-aware background polling + live focus refresh (Smart Clipboard!)
   useEffect(() => {
@@ -200,10 +256,16 @@ export default function App() {
       if (document.hidden) return;
       refreshDevices();
     }, 8000);
+    // Coming back from the IDE is exactly when branches and changed files are out of date.
+    let lastScan = Date.now();
     const onFocus = () => {
       refreshClipboard();
       refreshPorts();
       refreshTasks();
+      if (Date.now() - lastScan > 10_000) {
+        lastScan = Date.now();
+        refreshProjects();
+      }
     };
     window.addEventListener("focus", onFocus);
     return () => {
@@ -211,7 +273,7 @@ export default function App() {
       window.clearInterval(devId);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshPorts, refreshTasks, refreshDevices, refreshClipboard]);
+  }, [refreshPorts, refreshTasks, refreshDevices, refreshClipboard, refreshProjects]);
 
   // Global IDE keyboard shortcuts
   useEffect(() => {
@@ -230,8 +292,8 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setActiveModule("settings");
-      } else if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
-        const idx = Number(e.key) - 1;
+      } else if ((e.ctrlKey || e.metaKey) && /^[0-9]$/.test(e.key)) {
+        const idx = (Number(e.key) + 9) % 10; // 1…9, then 0 for the tenth
         if (MODULE_ORDER[idx]) {
           e.preventDefault();
           setActiveModule(MODULE_ORDER[idx]);
@@ -243,6 +305,10 @@ export default function App() {
   }, []);
 
   const saveSettings = async (next: AppSettings) => {
+    if (!settingsLoaded.current) {
+      toast("error", "Impostazioni non ancora caricate: riprova tra un attimo.");
+      return;
+    }
     try {
       const saved = await backend.saveSettings(next);
       setSettings(saved);
@@ -326,6 +392,18 @@ export default function App() {
       toast("info", `Avviato: ${label}`);
     } catch (e) {
       toast("error", String(e));
+    }
+  };
+
+  const startLaunchGroup = async (id: string) => {
+    setLaunchTab("groups");
+    setActiveModule("launch");
+    try {
+      await flushLaunchGroups();
+      await backend.startLaunchGroup(id);
+      refreshTasks();
+    } catch (e) {
+      toast("error", e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -476,7 +554,9 @@ export default function App() {
               <HttpInspectorView
                 incomingUrl={httpIncomingUrl}
                 incomingCurl={httpIncomingCurl}
+                incomingMode={httpIncomingMode}
                 onConsumeIncoming={() => {
+                  setHttpIncomingMode(null);
                   setHttpIncomingUrl(null);
                   setHttpIncomingCurl(null);
                 }}
@@ -518,6 +598,28 @@ export default function App() {
 
             {activeModule === "cleaner" && (
               <CleanerDockerView scanRoots={settings.scan_roots} onToast={toast} />
+            )}
+
+            {activeModule === "launch" && (
+              <LaunchView
+                tab={launchTab}
+                groups={launchGroups}
+                projects={projects}
+                tasks={tasks}
+                onTabChange={setLaunchTab}
+                onChangeGroups={changeLaunchGroups}
+                onFlushGroups={flushLaunchGroups}
+                onTasksChanged={refreshTasks}
+                onShowTask={(id) => {
+                  setActiveTaskId(id);
+                  setConsoleOpen(true);
+                }}
+                onOpenProject={(path) => {
+                  setSelectedProjectPath(path);
+                  setActiveModule("projects");
+                }}
+                onToast={toast}
+              />
             )}
 
             {activeModule === "settings" && (
@@ -591,7 +693,46 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         onToggleConsole={() => setConsoleOpen((o) => !o)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
+        launchGroups={launchGroups}
+        onStartLaunchGroup={startLaunchGroup}
+        onOpenActivity={() => {
+          setLaunchTab("activity");
+          setActiveModule("launch");
+        }}
+        onOpenCatcher={() => {
+          setHttpIncomingMode("catcher");
+          setActiveModule("http");
+        }}
       />
+
+      {closePrompt !== null && (
+        <div className="modal-backdrop" onClick={() => setClosePrompt(null)}>
+          <div className="dialog-modal" role="alertdialog" aria-label="Chiudere DevBoard?" onClick={(e) => e.stopPropagation()}>
+            <div className="dialog-header">
+              <h3>Chiudere DevBoard?</h3>
+            </div>
+            <div className="dialog-body">
+              {closePrompt === 1
+                ? "C'è un processo avviato da DevBoard ancora in esecuzione: verrà fermato."
+                : `Ci sono ${closePrompt} processi avviati da DevBoard ancora in esecuzione: verranno fermati.`}
+            </div>
+            <div className="dialog-footer">
+              <button type="button" className="btn" onClick={() => setClosePrompt(null)}>Annulla</button>
+              <button
+                id="confirm-close"
+                type="button"
+                className="btn btn-danger"
+                onClick={async () => {
+                  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+                  await getCurrentWindow().destroy();
+                }}
+              >
+                Ferma e chiudi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 

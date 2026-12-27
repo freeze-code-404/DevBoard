@@ -1,8 +1,11 @@
+pub mod activity;
+pub mod catcher;
 pub mod cleaner;
 pub mod clipboard;
 pub mod devices;
 pub mod docker;
 pub mod env_inspector;
+pub mod launch;
 pub mod network;
 pub mod os;
 pub mod ports;
@@ -12,6 +15,8 @@ pub mod runner;
 pub mod storage;
 pub mod telemetry;
 
+use catcher::CatcherManager;
+use launch::LaunchManager;
 use runner::RunnerManager;
 use std::sync::Arc;
 use storage::{resolve_data_dir, Storage};
@@ -20,6 +25,8 @@ use storage::{resolve_data_dir, Storage};
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub runner: RunnerManager,
+    pub launches: LaunchManager,
+    pub catcher: CatcherManager,
 }
 
 impl Default for AppState {
@@ -31,9 +38,12 @@ impl Default for AppState {
 impl AppState {
     pub fn new() -> Self {
         let dir = resolve_data_dir();
+        let storage = Arc::new(Storage::new(dir));
         Self {
-            storage: Arc::new(Storage::new(dir)),
+            catcher: CatcherManager::new(storage.load_catcher_config()),
+            launches: LaunchManager::default(),
             runner: RunnerManager::new(),
+            storage,
         }
     }
 }

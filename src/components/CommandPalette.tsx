@@ -18,8 +18,11 @@ import {
   Layers,
   GitBranch,
   GitPullRequest,
+  Rocket,
+  CalendarCheck,
+  Webhook,
 } from "lucide-react";
-import type { ModuleId, ProjectInfo, Snippet } from "../lib/types";
+import type { LaunchGroup, ModuleId, ProjectInfo, Snippet } from "../lib/types";
 import type { ToolboxSubId } from "../lib/toolbox";
 import type { ProjectSubTab } from "../modules/ProjectsView";
 import { MODULE_LABELS } from "../lib/i18n";
@@ -48,6 +51,10 @@ interface CommandPaletteProps {
   onToggleTheme: () => void;
   onToggleConsole: () => void;
   onOpenShortcuts: () => void;
+  launchGroups: LaunchGroup[];
+  onStartLaunchGroup: (id: string) => void;
+  onOpenActivity: () => void;
+  onOpenCatcher: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -65,6 +72,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleTheme,
   onToggleConsole,
   onOpenShortcuts,
+  launchGroups,
+  onStartLaunchGroup,
+  onOpenActivity,
+  onOpenCatcher,
 }) => {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -90,6 +101,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: "m-env", label: labels.env, group: "Modulo", hint: "Ctrl+7", icon: <KeyRound size={14} />, run: () => onNavigate("env") },
       { id: "m-scratchpad", label: labels.scratchpad, group: "Modulo", hint: "Ctrl+8", icon: <StickyNote size={14} />, run: () => onNavigate("scratchpad") },
       { id: "m-cleaner", label: labels.cleaner, group: "Modulo", hint: "Ctrl+9", icon: <HardDrive size={14} />, run: () => onNavigate("cleaner") },
+      { id: "m-launch", label: labels.launch, group: "Modulo", hint: "Ctrl+0", icon: <Rocket size={14} />, run: () => onNavigate("launch") },
       { id: "m-settings", label: labels.settings, group: "Modulo", hint: "Ctrl+,", icon: <Settings size={14} />, run: () => onNavigate("settings") },
     ];
 
@@ -159,6 +171,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }));
 
     const actions: PaletteItem[] = [
+      ...launchGroups.map((g) => ({
+        id: `lg-${g.id}`,
+        label: `Avvia gruppo: ${g.name}`,
+        group: "Azione",
+        icon: <Rocket size={14} />,
+        run: () => onStartLaunchGroup(g.id),
+      })),
+      {
+        id: "act-activity",
+        label: "Diario attività: cosa ho fatto?",
+        group: "Azione",
+        icon: <CalendarCheck size={14} />,
+        run: onOpenActivity,
+      },
+      {
+        id: "act-catcher",
+        label: "Webhook catcher & Mock server",
+        group: "Azione",
+        icon: <Webhook size={14} />,
+        run: onOpenCatcher,
+      },
       {
         id: "act-theme",
         label: theme === "dark" ? "Passa a tema Nordic Light" : "Passa a tema Obsidian Dark",
@@ -185,7 +218,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ];
 
     return [...modItems, ...subTabActions, ...actions, ...projItems, ...tools, ...snipItems];
-  }, [lang, theme, projects, snippets, onNavigate, onOpenProject, onOpenProjectSubTab, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole, onOpenShortcuts]);
+  }, [lang, theme, projects, snippets, launchGroups, onStartLaunchGroup, onOpenActivity, onOpenCatcher, onNavigate, onOpenProject, onOpenProjectSubTab, onOpenToolboxTool, onOpenSnippet, onToggleTheme, onToggleConsole, onOpenShortcuts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

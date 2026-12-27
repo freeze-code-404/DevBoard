@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ActivityReport,
+  CatcherConfig,
+  CatcherStatus,
+  LaunchGroup,
+  LaunchRun,
   AdbStatus,
   AppSettings,
   ArtifactEntry,
@@ -316,6 +321,64 @@ export const backend = {
       method: "POST",
       body: JSON.stringify({ label, command, cwd }),
     });
+  },
+
+  async sendTaskInput(id: string, text: string): Promise<void> {
+    if (isTauri()) return invoke("send_task_input", { id, text });
+    await httpJson("/tasks/input", { method: "POST", body: JSON.stringify({ id, text }) });
+  },
+
+  async getLaunchGroups(): Promise<LaunchGroup[]> {
+    if (isTauri()) return invoke("get_launch_groups");
+    return httpJson("/launch/groups");
+  },
+
+  async saveLaunchGroups(groups: LaunchGroup[]): Promise<LaunchGroup[]> {
+    if (isTauri()) return invoke("save_launch_groups", { groups });
+    return httpJson("/launch/groups", { method: "POST", body: JSON.stringify(groups) });
+  },
+
+  async listLaunchRuns(): Promise<LaunchRun[]> {
+    if (isTauri()) return invoke("list_launch_runs");
+    return httpJson("/launch/runs");
+  },
+
+  async startLaunchGroup(id: string): Promise<void> {
+    if (isTauri()) return invoke("start_launch_group", { id });
+    await httpJson("/launch/start", { method: "POST", body: JSON.stringify({ id }) });
+  },
+
+  async stopLaunchGroup(id: string): Promise<void> {
+    if (isTauri()) {
+      await invoke("stop_launch_group", { id });
+      return;
+    }
+    await httpJson("/launch/stop", { method: "POST", body: JSON.stringify({ id }) });
+  },
+
+  async getActivity(days: number, onlyMine: boolean): Promise<ActivityReport> {
+    if (isTauri()) return invoke("get_activity", { days, onlyMine });
+    return httpJson(`/activity?days=${days}&only_mine=${onlyMine}`);
+  },
+
+  async getCatcherStatus(): Promise<CatcherStatus> {
+    if (isTauri()) return invoke("catcher_status");
+    return httpJson("/catcher");
+  },
+
+  async saveCatcherConfig(config: CatcherConfig): Promise<CatcherStatus> {
+    if (isTauri()) return invoke("save_catcher_config", { config });
+    return httpJson("/catcher/config", { method: "POST", body: JSON.stringify(config) });
+  },
+
+  async catcherAction(action: "start" | "stop" | "clear"): Promise<CatcherStatus> {
+    if (isTauri()) return invoke("catcher_action", { action });
+    return httpJson("/catcher/action", { method: "POST", body: JSON.stringify({ action }) });
+  },
+
+  /** Desktop only: in the browser there is no system-wide hotkey to register. */
+  async setGlobalShortcut(shortcut: string): Promise<void> {
+    if (isTauri()) await invoke("set_global_shortcut", { shortcut });
   },
 
   async listTasks(): Promise<TaskSummary[]> {

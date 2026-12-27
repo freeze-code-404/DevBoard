@@ -1,5 +1,7 @@
-use crate::os::{command_no_window, find_executable, tokio_command_no_window};
-use crate::runner::{kill_tree, RunnerManager};
+use crate::os::{
+    command_no_window, find_executable, isolate_process_group, pump_lines, tokio_command_no_window,
+};
+use crate::runner::{terminate_child, RunnerManager};
 use crate::storage::{DeployHistoryEntry, Storage};
 use base64::Engine;
 use chrono::Utc;
@@ -9,7 +11,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -1505,6 +1507,12 @@ fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).map_err(|e| format!("read zip entry error: {e}"))?;
             std::io::Write::write_all(&mut out_file, &buf).map_err(|e| format!("write error: {e}"))?;
+            // Keep the executable bit, otherwise a zipped `gradlew` cannot be launched.
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode | 0o600));
+            }
         }
     }
     Ok(())
@@ -1539,7 +1547,11 @@ async fn run_streaming_step(
     kill_rx: &mut oneshot::Receiver<()>,
 ) -> Result<(bool, String), String> {
     let mut cmd = tokio_command_no_window(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_process_group(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -1559,12 +1571,14 @@ async fn run_streaming_step(
     let cap_out = captured.clone();
     let h_out = tokio::spawn(async move {
         if let Some(s) = stdout {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                cap_out.lock().unwrap_or_else(|e| e.into_inner()).push_str(&l);
-                cap_out.lock().unwrap_or_else(|e| e.into_inner()).push('\n');
+            pump_lines(s, |l| {
+                let mut cap = cap_out.lock().unwrap_or_else(|e| e.into_inner());
+                cap.push_str(&l);
+                cap.push('\n');
+                drop(cap);
                 r_out.append_line(&tid_out, "stdout", l);
-            }
+            })
+            .await;
         }
     });
 
@@ -1573,12 +1587,14 @@ async fn run_streaming_step(
     let cap_err = captured.clone();
     let h_err = tokio::spawn(async move {
         if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                cap_err.lock().unwrap_or_else(|e| e.into_inner()).push_str(&l);
-                cap_err.lock().unwrap_or_else(|e| e.into_inner()).push('\n');
+            pump_lines(s, |l| {
+                let mut cap = cap_err.lock().unwrap_or_else(|e| e.into_inner());
+                cap.push_str(&l);
+                cap.push('\n');
+                drop(cap);
                 r_err.append_line(&tid_err, "stderr", l);
-            }
+            })
+            .await;
         }
     });
 
@@ -1592,10 +1608,7 @@ async fn run_streaming_step(
             Ok((status.success(), text))
         }
         _ = &mut *kill_rx => {
-            if let Some(cpid) = pid {
-                kill_tree(cpid);
-            }
-            let _ = child.kill().await;
+            terminate_child(&mut child).await;
             runner.set_task_pid(task_id, None);
             Err("Deploy annullato dall'utente.".into())
         }

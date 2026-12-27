@@ -280,9 +280,25 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
                           />
                         </td>
                         <td>
+                          {!isHidden && entry.value.includes("\n") ? (
+                            // A one-line input would silently strip the line breaks of a private key.
+                            <textarea
+                              className="textarea mono"
+                              style={{ width: "100%" }}
+                              rows={Math.min(8, entry.value.split("\n").length)}
+                              value={entry.value}
+                              onChange={(e) => {
+                                setEntries((prev) =>
+                                  prev.map((it, i) => (i === idx ? { ...it, value: e.target.value } : it))
+                                );
+                                setDirty(true);
+                              }}
+                            />
+                          ) : (
                           <input
                             className="input input-sm mono"
                             style={{ width: "100%" }}
+                            readOnly={isHidden && entry.value.includes("\n")}
                             type={isHidden ? "password" : "text"}
                             value={entry.value}
                             onChange={(e) => {
@@ -292,6 +308,7 @@ export const EnvInspectorView: React.FC<EnvInspectorViewProps> = ({
                               setDirty(true);
                             }}
                           />
+                          )}
                         </td>
                         <td style={{ textAlign: "right" }}>
                           <div className="row" style={{ justifyContent: "flex-end", gap: 3 }}>

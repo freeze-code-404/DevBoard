@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Radar,
   CopyPlus,
+  Webhook,
 } from "lucide-react";
 import type {
   DnsLookupResult,
@@ -28,10 +29,14 @@ import type { ToolboxSubId } from "../lib/toolbox";
 import { backend, copyText, formatBytes } from "../lib/backend";
 import { buildCurlCommand, parseCurlCommand } from "../lib/curlParser";
 import { JsonHighlight } from "../components/JsonHighlight";
+import { CatcherPanel } from "../components/CatcherPanel";
+
+export type HttpMode = "http" | "net" | "catcher";
 
 interface HttpInspectorViewProps {
   incomingUrl: string | null;
   incomingCurl: string | null;
+  incomingMode: HttpMode | null;
   onConsumeIncoming: () => void;
   onSendToToolbox?: (subTool: ToolboxSubId, payload: string) => void;
   onToast: (kind: "success" | "error" | "info", text: string) => void;
@@ -41,7 +46,7 @@ const emptyReq = (): SavedHttpRequest => ({
   id: crypto.randomUUID(),
   name: "Nuova richiesta",
   method: "GET",
-  url: "{{BASE_URL}}/api/health",
+  url: "{{BASE_URL}}/health",
   headers: [{ key: "Accept", value: "application/json", enabled: true }],
   params: [],
   body: "",
@@ -56,11 +61,12 @@ const emptyReq = (): SavedHttpRequest => ({
 export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
   incomingUrl,
   incomingCurl,
+  incomingMode,
   onConsumeIncoming,
   onSendToToolbox,
   onToast,
 }) => {
-  const [mode, setMode] = useState<"http" | "net">("http");
+  const [mode, setMode] = useState<HttpMode>("http");
   const [store, setStore] = useState<HttpStore>({ saved: [], history: [], env_vars: [] });
   const [req, setReq] = useState<SavedHttpRequest>(emptyReq);
   const [reqTab, setReqTab] = useState<"params" | "headers" | "auth" | "body">("headers");
@@ -74,7 +80,7 @@ export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
 
   // Network diagnostics
   const [netHost, setNetHost] = useState("127.0.0.1");
-  const [netPort, setNetPort] = useState("47890");
+  const [netPort, setNetPort] = useState("3000");
   const [scanPortsStr, setScanPortsStr] = useState("3000, 3001, 4200, 5173, 5432, 6379, 8000, 8080, 27017, 47890");
   const [netBusy, setNetBusy] = useState<string | null>(null);
   const [tcpRes, setTcpRes] = useState<TcpCheckResult | null>(null);
@@ -95,6 +101,13 @@ export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
   useEffect(() => {
     loadStore();
   }, []);
+
+  useEffect(() => {
+    if (incomingMode) {
+      setMode(incomingMode);
+      onConsumeIncoming();
+    }
+  }, [incomingMode]);
 
   useEffect(() => {
     if (incomingUrl) {
@@ -239,9 +252,22 @@ export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
         <button type="button" className={`tab-btn ${mode === "net" ? "active" : ""}`} onClick={() => setMode("net")}>
           <Radio size={13} /> Diagnostica Rete (TCP / Scan / DNS / TLS)
         </button>
+        <button type="button" className={`tab-btn ${mode === "catcher" ? "active" : ""}`} onClick={() => setMode("catcher")}>
+          <Webhook size={13} /> Webhook & Mock
+        </button>
       </div>
 
-      {mode === "http" ? (
+      {mode === "catcher" ? (
+        <CatcherPanel
+          onOpenInClient={(captured) => {
+            setReq(captured);
+            setResponse(null);
+            setReqTab(captured.body ? "body" : "headers");
+            setMode("http");
+          }}
+          onToast={onToast}
+        />
+      ) : mode === "http" ? (
         <div className="split-view narrow-left" style={{ flex: 1, minHeight: 0 }}>
           <aside className="explorer-pane">
             <div className="pane-header">
@@ -330,7 +356,7 @@ export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
                 value={req.url}
                 onChange={(e) => setReq({ ...req, url: e.target.value })}
                 onKeyDown={(e) => e.key === "Enter" && handleSend()}
-                placeholder="{{BASE_URL}}/api/health"
+                placeholder="{{BASE_URL}}/health"
               />
               <button id="http-send-btn" type="button" className="btn btn-primary" onClick={handleSend} disabled={sending}>
                 <Send size={13} /> {sending ? "Invio…" : "Invia"}
@@ -390,7 +416,7 @@ export const HttpInspectorView: React.FC<HttpInspectorViewProps> = ({
                         <input
                           className="input input-sm mono"
                           style={{ flex: 1 }}
-                          placeholder="http://127.0.0.1:47890"
+                          placeholder="http://127.0.0.1:3000"
                           value={kv.value}
                           onChange={(e) => setEnvDraft(updateKv(envDraft, idx, { value: e.target.value }))}
                         />

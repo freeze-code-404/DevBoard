@@ -11,6 +11,7 @@ export const MODULE_LABELS: Record<string, Record<ModuleId, string>> = {
     env: ".env Inspector",
     scratchpad: "Scratchpad & Appunti",
     cleaner: "Cleaner & Docker",
+    launch: "Avvio & Attività",
     settings: "Impostazioni",
   },
   en: {
@@ -23,6 +24,7 @@ export const MODULE_LABELS: Record<string, Record<ModuleId, string>> = {
     env: ".env Inspector",
     scratchpad: "Scratchpad & Notes",
     cleaner: "Cleaner & Docker",
+    launch: "Launch & Activity",
     settings: "Settings",
   },
 };

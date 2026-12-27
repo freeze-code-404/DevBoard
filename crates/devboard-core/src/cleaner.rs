@@ -64,6 +64,21 @@ fn dir_stats(dir: &Path) -> (u64, usize, i64) {
     (size, count, days_ago)
 }
 
+/// True when the folder holds files committed to Git (e.g. a `build/` with hand-written scripts):
+/// those are sources, not something a build can regenerate.
+fn is_tracked_by_git(dir: &Path) -> bool {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return false;
+    };
+    crate::projects::git_cmd()
+        .arg("-C")
+        .arg(parent)
+        .args(["ls-files", "-z", "--"])
+        .arg(name)
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+}
+
 pub fn scan_artifacts(roots: &[String]) -> Vec<ArtifactEntry> {
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -119,6 +134,10 @@ pub fn scan_artifacts(roots: &[String]) -> Vec<ArtifactEntry> {
                 if (name == "bin" || name == "obj") && !has_project_parent {
                     continue;
                 }
+                if is_tracked_by_git(p) {
+                    walker.skip_current_dir();
+                    continue;
+                }
 
                 let path_str = p.to_string_lossy().to_string();
                 if seen.insert(path_str.clone()) {
@@ -168,6 +187,10 @@ pub fn trash_artifacts(paths: &[String]) -> TrashResult {
             failed.push(format!("{raw}: cartella non trovata"));
             continue;
         }
+        if is_tracked_by_git(p) {
+            failed.push(format!("{raw}: contiene file versionati in Git, non viene toccata"));
+            continue;
+        }
         let (size, _, _) = dir_stats(p);
         match trash::delete(p) {
             Ok(()) => {
@@ -184,5 +207,30 @@ pub fn trash_artifacts(paths: &[String]) -> TrashResult {
         removed,
         failed,
         freed_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_offers_folders_committed_to_git() {
+        let root = std::env::temp_dir().join(format!("devboard-clean-{}", uuid::Uuid::new_v4()));
+        for d in ["app/build", "app/dist"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("f.js"), vec![b'x'; 100 * 1024]).unwrap();
+        }
+        let git = |args: &[&str]| {
+            assert!(crate::projects::git_cmd().arg("-C").arg(root.join("app")).args(args).output().unwrap().status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "build"]);
+        let found = scan_artifacts(&[root.to_string_lossy().to_string()]);
+        assert_eq!(found.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["dist"]);
+        let res = trash_artifacts(&[root.join("app/build").to_string_lossy().to_string()]);
+        assert!(res.removed.is_empty() && res.failed.len() == 1);
+        assert!(root.join("app/build/f.js").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

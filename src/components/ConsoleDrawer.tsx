@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Square, Trash2, Copy, X, Terminal, RotateCw, Search } from "lucide-react";
+import { Square, Trash2, Copy, X, Terminal, RotateCw, Search, ChevronRight } from "lucide-react";
 import type { LogLine, TaskSummary } from "../lib/types";
 import { backend, copyText } from "../lib/backend";
 
@@ -91,6 +91,7 @@ export const ConsoleDrawer: React.FC<ConsoleDrawerProps> = ({
   const [height, setHeight] = useState(220);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [filter, setFilter] = useState("");
+  const [input, setInput] = useState("");
   const bodyRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
   const nextSeqRef = useRef(0);
@@ -212,11 +213,19 @@ export const ConsoleDrawer: React.FC<ConsoleDrawerProps> = ({
     onToast("success", "Log copiati negli appunti.");
   };
 
-  const canRerun =
-    !!activeTask &&
-    !!onRerunTask &&
-    activeTask.status !== "running" &&
-    !activeTask.command.startsWith("deploy-target ");
+  // Deploys are driven by the Device Lab: their "command" is a description, not a shell line.
+  const isShellTask = !!activeTask && !activeTask.label.startsWith("Deploy →");
+  const canRerun = isShellTask && !!onRerunTask && activeTask.status !== "running";
+
+  const handleSendInput = async () => {
+    if (!activeTask) return;
+    try {
+      await backend.sendTaskInput(activeTask.id, input);
+      setInput("");
+    } catch (e) {
+      onToast("error", String(e));
+    }
+  };
 
   return (
     <section className="console-drawer" style={{ height }} aria-label="Output Console">
@@ -338,6 +347,24 @@ export const ConsoleDrawer: React.FC<ConsoleDrawerProps> = ({
           </div>
         )}
       </div>
+
+      {isShellTask && activeTask.status === "running" && (
+        <form
+          className="console-input-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSendInput();
+          }}
+        >
+          <ChevronRight size={12} />
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Rispondi al processo e premi Invio (es. y)"
+            aria-label="Invia input al processo"
+          />
+        </form>
+      )}
     </section>
   );
 };

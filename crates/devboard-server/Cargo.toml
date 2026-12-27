@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 devboard-core.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["json", "query", "multipart"] }
 tower-http.workspace = true
 tokio.workspace = true
 serde.workspace = true

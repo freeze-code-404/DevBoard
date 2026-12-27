@@ -1,11 +1,12 @@
-use crate::os::tokio_command_no_window;
+use crate::os::{isolate_process_group, pump_lines, shell_command};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, oneshot};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +29,9 @@ pub struct TaskSummary {
     pub ended_at: Option<i64>,
     pub line_count: usize,
     pub pid: Option<u32>,
+    /// Launch group that started this task, if any.
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,40 +46,64 @@ struct TaskRecord {
     lines: Vec<LogLine>,
     next_seq: usize,
     kill_tx: Option<oneshot::Sender<()>>,
+    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+/// Tasks and their display order live behind one lock: with two separate locks, `list_tasks` and
+/// `start_command` took them in opposite order and could deadlock.
+#[derive(Default)]
+struct Inner {
+    tasks: HashMap<String, TaskRecord>,
+    order: Vec<String>, // newest first
 }
 
 const MAX_LINES: usize = 2500;
+const MAX_FINISHED_TASKS: usize = 40;
+const STOP_GRACE: Duration = Duration::from_millis(1500);
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RunnerManager {
-    tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
-    order: Arc<Mutex<Vec<String>>>,
-    events: broadcast::Sender<(String, LogLine)>,
-}
-
-impl Default for RunnerManager {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl RunnerManager {
     pub fn new() -> Self {
-        let (events, _) = broadcast::channel(512);
-        Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            order: Arc::new(Mutex::new(Vec::new())),
-            events,
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, summary: TaskSummary) -> oneshot::Receiver<()> {
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let mut inner = self.lock();
+        let id = summary.id.clone();
+        inner.order.insert(0, id.clone());
+        inner.tasks.insert(
+            id,
+            TaskRecord {
+                summary,
+                lines: Vec::new(),
+                next_seq: 0,
+                kill_tx: Some(kill_tx),
+                stdin_tx: None,
+            },
+        );
+
+        // Forget the oldest finished tasks so that a long session does not grow without bound.
+        let finished: Vec<String> = inner
+            .order
+            .iter()
+            .filter(|id| inner.tasks.get(*id).is_some_and(|r| r.summary.status != "running"))
+            .skip(MAX_FINISHED_TASKS)
+            .cloned()
+            .collect();
+        for id in &finished {
+            inner.tasks.remove(id);
         }
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<(String, LogLine)> {
-        self.events.subscribe()
-    }
-
-    pub fn create_synthetic_task(&self, label: &str, command: &str, cwd: &str) -> String {
-        let (id, _) = self.create_cancellable_task(label, command, cwd);
-        id
+        inner.order.retain(|id| !finished.contains(id));
+        kill_rx
     }
 
     pub fn create_cancellable_task(
@@ -84,197 +112,139 @@ impl RunnerManager {
         command: &str,
         cwd: &str,
     ) -> (String, oneshot::Receiver<()>) {
-        let id = Uuid::new_v4().to_string();
-        let (kill_tx, kill_rx) = oneshot::channel::<()>();
-        let rec = TaskRecord {
-            summary: TaskSummary {
-                id: id.clone(),
-                label: label.into(),
-                command: command.into(),
-                cwd: cwd.into(),
-                status: "running".into(),
-                exit_code: None,
-                started_at: Utc::now().timestamp(),
-                ended_at: None,
-                line_count: 0,
-                pid: None,
-            },
-            lines: Vec::new(),
-            next_seq: 0,
-            kill_tx: Some(kill_tx),
-        };
-        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), rec);
-        self.order.lock().unwrap_or_else(|e| e.into_inner()).insert(0, id.clone());
-        (id, kill_rx)
+        let summary = new_summary(label.into(), command.into(), cwd.into(), None, None);
+        let id = summary.id.clone();
+        (id, self.insert(summary))
     }
 
     pub fn set_task_pid(&self, task_id: &str, pid: Option<u32>) {
-        if let Some(rec) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(task_id) {
+        if let Some(rec) = self.lock().tasks.get_mut(task_id) {
             rec.summary.pid = pid;
         }
     }
 
     pub fn append_line(&self, task_id: &str, stream: &str, text: String) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = tasks.get_mut(task_id) {
-            let line = LogLine {
+        if let Some(rec) = self.lock().tasks.get_mut(task_id) {
+            rec.lines.push(LogLine {
                 seq: rec.next_seq,
                 stream: stream.into(),
                 text,
                 ts: Utc::now().timestamp_millis(),
-            };
+            });
             rec.next_seq += 1;
-            rec.lines.push(line.clone());
             if rec.lines.len() > MAX_LINES {
                 let drain = rec.lines.len() - MAX_LINES;
                 rec.lines.drain(0..drain);
             }
             rec.summary.line_count = rec.next_seq;
-            let _ = self.events.send((task_id.to_string(), line));
         }
     }
 
     pub fn finish_task(&self, task_id: &str, status: &str, exit_code: Option<i32>) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = tasks.get_mut(task_id) {
+        if let Some(rec) = self.lock().tasks.get_mut(task_id) {
             rec.summary.status = status.into();
             rec.summary.exit_code = exit_code;
             rec.summary.ended_at = Some(Utc::now().timestamp());
             rec.kill_tx = None;
+            rec.stdin_tx = None;
         }
     }
 
+    /// Starts a shell command. Must be called from within a Tokio runtime.
     pub fn start_command(
         &self,
         label: String,
         command: String,
         cwd: String,
     ) -> Result<TaskSummary, String> {
-        let id = Uuid::new_v4().to_string();
-        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+        self.start_command_in_group(label, command, cwd, None)
+    }
 
-        #[cfg(target_os = "windows")]
-        let mut cmd = {
-            let mut c = tokio_command_no_window("cmd.exe");
-            c.args(["/C", &command]);
-            c
-        };
-        #[cfg(not(target_os = "windows"))]
-        let mut cmd = {
-            let mut c = tokio_command_no_window("sh");
-            c.args(["-c", &command]);
-            c
-        };
-
-        if !cwd.trim().is_empty() && std::path::Path::new(&cwd).is_dir() {
-            cmd.current_dir(&cwd);
+    pub fn start_command_in_group(
+        &self,
+        label: String,
+        command: String,
+        cwd: String,
+        group_id: Option<String>,
+    ) -> Result<TaskSummary, String> {
+        let mut cmd = shell_command(&command);
+        let dir = cwd.trim();
+        if !dir.is_empty() {
+            // Running in the wrong folder is worse than not running at all.
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(format!("Cartella di lavoro non trovata: {dir}"));
+            }
+            cmd.current_dir(dir);
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        // On Unix, put the child shell in its own process group so stopping kills child trees cleanly.
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                // Create a new process group with pgid == pid
-                extern "C" {
-                    fn setpgid(pid: i32, pgid: i32) -> i32;
-                }
-                setpgid(0, 0);
-                Ok(())
-            });
-        }
+        // stdin stays open on purpose: watchers such as `esbuild --watch` quit when it is closed.
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        isolate_process_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn command '{command}': {e}"))?;
+            .map_err(|e| format!("Impossibile avviare '{command}': {e}"))?;
         let pid = child.id();
-
-        let summary = TaskSummary {
-            id: id.clone(),
-            label,
-            command: command.clone(),
-            cwd: cwd.clone(),
-            status: "running".into(),
-            exit_code: None,
-            started_at: Utc::now().timestamp(),
-            ended_at: None,
-            line_count: 0,
-            pid,
-        };
-
-        {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            tasks.insert(
-                id.clone(),
-                TaskRecord {
-                    summary: summary.clone(),
-                    lines: Vec::new(),
-                    next_seq: 0,
-                    kill_tx: Some(kill_tx),
-                },
-            );
-            self.order.lock().unwrap_or_else(|e| e.into_inner()).insert(0, id.clone());
-        }
-
+        let summary = new_summary(label, command.clone(), cwd, pid, group_id);
+        let id = summary.id.clone();
+        let mut kill_rx = self.insert(summary.clone());
         self.append_line(&id, "system", format!("$ {command}"));
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            if let Some(rec) = self.lock().tasks.get_mut(&id) {
+                rec.stdin_tx = Some(tx);
+            }
+            tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-
-        let mgr_out = self.clone();
-        let id_out = id.clone();
+        let (out_mgr, out_id) = (self.clone(), id.clone());
         let out_handle = tokio::spawn(async move {
             if let Some(out) = stdout {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    mgr_out.append_line(&id_out, "stdout", line);
-                }
+                pump_lines(out, |l| out_mgr.append_line(&out_id, "stdout", l)).await;
             }
         });
-
-        let mgr_err = self.clone();
-        let id_err = id.clone();
+        let (err_mgr, err_id) = (self.clone(), id.clone());
         let err_handle = tokio::spawn(async move {
             if let Some(err) = stderr {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    mgr_err.append_line(&id_err, "stderr", line);
-                }
+                pump_lines(err, |l| err_mgr.append_line(&err_id, "stderr", l)).await;
             }
         });
 
-        let mgr_wait = self.clone();
-        let id_wait = id.clone();
+        let mgr = self.clone();
         tokio::spawn(async move {
             tokio::select! {
                 res = child.wait() => {
-                    // Drain remaining stdout/stderr lines before marking task finished
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), out_handle).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), err_handle).await;
+                    // Drain remaining output before marking the task finished.
+                    let _ = tokio::time::timeout(Duration::from_millis(800), out_handle).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(800), err_handle).await;
                     match res {
+                        Ok(status) if status.success() => {
+                            mgr.append_line(&id, "system", "[done] exit code 0".into());
+                            mgr.finish_task(&id, "exited", status.code());
+                        }
                         Ok(status) => {
-                            let code = status.code();
-                            if status.success() {
-                                mgr_wait.append_line(&id_wait, "system", format!("[done] exit code {}", code.unwrap_or(0)));
-                                mgr_wait.finish_task(&id_wait, "exited", code);
-                            } else {
-                                mgr_wait.append_line(&id_wait, "stderr", format!("[failed] exit code {:?}", code));
-                                mgr_wait.finish_task(&id_wait, "failed", code);
-                            }
+                            let code = status.code().map_or("segnale".to_string(), |c| c.to_string());
+                            mgr.append_line(&id, "stderr", format!("[failed] exit code {code}"));
+                            mgr.finish_task(&id, "failed", status.code());
                         }
                         Err(e) => {
-                            mgr_wait.append_line(&id_wait, "stderr", format!("[error] {e}"));
-                            mgr_wait.finish_task(&id_wait, "failed", None);
+                            mgr.append_line(&id, "stderr", format!("[error] {e}"));
+                            mgr.finish_task(&id, "failed", None);
                         }
                     }
                 }
                 _ = &mut kill_rx => {
-                    if let Some(cpid) = pid {
-                        kill_tree(cpid);
-                    }
-                    let _ = child.kill().await;
-                    mgr_wait.append_line(&id_wait, "system", "[stopped by user]".into());
-                    mgr_wait.finish_task(&id_wait, "stopped", None);
+                    terminate_child(&mut child).await;
+                    mgr.append_line(&id, "system", "[stopped by user]".into());
+                    mgr.finish_task(&id, "stopped", None);
                 }
             }
         });
@@ -282,82 +252,247 @@ impl RunnerManager {
         Ok(summary)
     }
 
+    /// Sends a line of text to the standard input of a running task.
+    pub fn send_input(&self, task_id: &str, text: &str) -> Result<(), String> {
+        let tx = self
+            .lock()
+            .tasks
+            .get(task_id)
+            .and_then(|r| r.stdin_tx.clone())
+            .ok_or("Il processo non è in esecuzione o non accetta input.")?;
+        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+        tx.send(format!("{text}{eol}"))
+            .map_err(|_| "Il processo ha chiuso l'input.".to_string())?;
+        self.append_line(task_id, "system", format!("> {text}"));
+        Ok(())
+    }
+
     pub fn stop_task(&self, task_id: &str) -> Result<(), String> {
-        let tx = {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            let rec = tasks
-                .get_mut(task_id)
-                .ok_or_else(|| format!("Task not found: {task_id}"))?;
-            rec.kill_tx.take()
-        };
+        let tx = self
+            .lock()
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| format!("Task not found: {task_id}"))?
+            .kill_tx
+            .take();
         if let Some(sender) = tx {
             let _ = sender.send(());
         }
         Ok(())
     }
 
+    /// Stops every running task of a launch group and returns how many were signalled.
+    pub fn stop_group(&self, group_id: &str) -> usize {
+        let ids: Vec<String> = self
+            .list_tasks()
+            .into_iter()
+            .filter(|t| t.status == "running" && t.group_id.as_deref() == Some(group_id))
+            .map(|t| t.id)
+            .collect();
+        ids.iter().filter(|id| self.stop_task(id).is_ok()).count()
+    }
+
+    /// Synchronously kills every running process tree. Called when the app exits, so that closing
+    /// DevBoard never leaves dev servers behind holding their ports.
+    pub fn shutdown(&self) {
+        let pids: Vec<u32> = self
+            .list_tasks()
+            .into_iter()
+            .filter(|t| t.status == "running")
+            .filter_map(|t| t.pid)
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        for pid in &pids {
+            kill_tree(*pid, false);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::thread::sleep(Duration::from_millis(400));
+            for pid in &pids {
+                kill_tree(*pid, true);
+            }
+        }
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Option<TaskSummary> {
+        self.lock().tasks.get(task_id).map(|r| r.summary.clone())
+    }
+
     pub fn list_tasks(&self) -> Vec<TaskSummary> {
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        order
+        let inner = self.lock();
+        inner
+            .order
             .iter()
-            .filter_map(|id| tasks.get(id).map(|r| r.summary.clone()))
+            .filter_map(|id| inner.tasks.get(id).map(|r| r.summary.clone()))
             .collect()
     }
 
     pub fn get_task_logs(&self, task_id: &str, since_seq: usize) -> Result<TaskLogsResponse, String> {
-        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = tasks
+        let inner = self.lock();
+        let rec = inner
+            .tasks
             .get(task_id)
             .ok_or_else(|| format!("Task not found: {task_id}"))?;
-        let lines: Vec<LogLine> = rec
-            .lines
-            .iter()
-            .filter(|l| l.seq >= since_seq)
-            .cloned()
-            .collect();
         Ok(TaskLogsResponse {
             task: rec.summary.clone(),
-            lines,
+            lines: rec.lines.iter().filter(|l| l.seq >= since_seq).cloned().collect(),
             next_seq: rec.next_seq,
         })
     }
 
     pub fn clear_task(&self, task_id: &str) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let should_remove = tasks
-            .get(task_id)
-            .map(|r| r.summary.status != "running")
-            .unwrap_or(false);
-        if should_remove {
-            tasks.remove(task_id);
-            self.order.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != task_id);
-            Ok(())
-        } else if let Some(rec) = tasks.get_mut(task_id) {
+        let mut inner = self.lock();
+        let rec = inner
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| format!("Task not found: {task_id}"))?;
+        if rec.summary.status == "running" {
             rec.lines.clear();
-            Ok(())
         } else {
-            Err(format!("Task not found: {task_id}"))
+            inner.tasks.remove(task_id);
+            inner.order.retain(|id| id != task_id);
         }
+        Ok(())
     }
 }
 
-pub(crate) fn kill_tree(pid: u32) {
+fn new_summary(
+    label: String,
+    command: String,
+    cwd: String,
+    pid: Option<u32>,
+    group_id: Option<String>,
+) -> TaskSummary {
+    TaskSummary {
+        id: Uuid::new_v4().to_string(),
+        label,
+        command,
+        cwd,
+        status: "running".into(),
+        exit_code: None,
+        started_at: Utc::now().timestamp(),
+        ended_at: None,
+        line_count: 0,
+        pid,
+        group_id,
+    }
+}
+
+/// Asks the whole process tree to stop, then forces it after a short grace period.
+pub(crate) async fn terminate_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        kill_tree(pid, false);
+        let _ = tokio::time::timeout(STOP_GRACE, child.wait()).await;
+        kill_tree(pid, true);
+    }
+    let _ = child.kill().await;
+}
+
+fn kill_tree(pid: u32, force: bool) {
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::os::command_no_window("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output();
+        // Console programs ignore a plain `taskkill`, so the tree is always killed with /F.
+        if !force {
+            let _ = crate::os::command_no_window("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // Send TERM to the whole process group (-pid), then fallback to single pid
-        let neg = format!("-{pid}");
+        // Every child is the leader of its own group (see `isolate_process_group`).
+        let signal = if force { "-KILL" } else { "-TERM" };
         let _ = crate::os::command_no_window("kill")
-            .args(["-TERM", "--", &neg])
+            .args([signal, "--", &format!("-{pid}")])
             .output();
-        let _ = crate::os::command_no_window("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn wait_finished(mgr: &RunnerManager, id: &str) -> TaskSummary {
+        for _ in 0..100 {
+            let t = mgr.get_task(id).unwrap();
+            if t.status != "running" {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("task did not finish");
+    }
+
+    #[tokio::test]
+    async fn runs_a_command_with_quotes() {
+        let mgr = RunnerManager::new();
+        let t = mgr
+            .start_command("echo".into(), "echo \"ciao mondo\" && echo fine".into(), String::new())
+            .unwrap();
+        assert_eq!(wait_finished(&mgr, &t.id).await.status, "exited");
+        let logs = mgr.get_task_logs(&t.id, 0).unwrap();
+        let out: Vec<&str> =
+            logs.lines.iter().filter(|l| l.stream == "stdout").map(|l| l.text.trim()).collect();
+        assert_eq!(out.len(), 2);
+        assert!(out[0].contains("ciao mondo") && !out[0].contains('\\'));
+        assert_eq!(out[1], "fine");
+    }
+
+    #[tokio::test]
+    async fn stops_a_running_command_and_rejects_missing_cwd() {
+        let mgr = RunnerManager::new();
+        let cmd = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30 & sleep 30" };
+        let t = mgr
+            .start_command_in_group("long".into(), cmd.into(), String::new(), Some("g1".into()))
+            .unwrap();
+        assert_eq!(mgr.stop_group("other"), 0);
+        assert_eq!(mgr.stop_group("g1"), 1);
+        assert_eq!(wait_finished(&mgr, &t.id).await.status, "stopped");
+
+        assert!(mgr
+            .start_command("x".into(), "echo x".into(), "/percorso/che/non/esiste".into())
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sends_input_to_a_waiting_process() {
+        let mgr = RunnerManager::new();
+        let t = mgr
+            .start_command("ask".into(), "read nome; echo \"ciao $nome\"".into(), String::new())
+            .unwrap();
+        mgr.send_input(&t.id, "Ada").unwrap();
+        assert_eq!(wait_finished(&mgr, &t.id).await.status, "exited");
+        let logs = mgr.get_task_logs(&t.id, 0).unwrap();
+        assert!(logs.lines.iter().any(|l| l.stream == "stdout" && l.text == "ciao Ada"));
+        assert!(mgr.send_input(&t.id, "x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_grandchildren() {
+        let mgr = RunnerManager::new();
+        let t = mgr
+            .start_command("tree".into(), "sleep 41.5 & echo $!; wait".into(), String::new())
+            .unwrap();
+        let mut grandchild = String::new();
+        for _ in 0..60 {
+            if let Some(l) =
+                mgr.get_task_logs(&t.id, 0).unwrap().lines.iter().find(|l| l.stream == "stdout")
+            {
+                grandchild = l.text.trim().to_string();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!grandchild.is_empty());
+        mgr.shutdown();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let alive = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+            .map(|s| !s.contains(") Z "))
+            .unwrap_or(false);
+        assert!(!alive, "il processo nipote {grandchild} è ancora vivo");
     }
 }

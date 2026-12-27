@@ -29,6 +29,7 @@ const GROUPS = [
       { keys: ["Ctrl", "7"], desc: ".env Inspector & Diff" },
       { keys: ["Ctrl", "8"], desc: "Scratchpad & Clipboard History" },
       { keys: ["Ctrl", "9"], desc: "Disk Cleaner & Docker" },
+      { keys: ["Ctrl", "0"], desc: "Avvio di gruppo & Diario attività" },
     ],
   },
 ];

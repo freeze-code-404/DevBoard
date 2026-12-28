@@ -35,9 +35,34 @@ jobs:
       - run: cargo test -p devboard-core -p devboard-server
       - run: cargo check --workspace
 
+  # Opens the real app: some crashes only exist behind Tauri and never show up in the browser.
+  desktop-windows:
+    name: Desktop app (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm install --no-save playwright-core
+      - run: npx tauri build --no-bundle
+      - run: cargo build -p devboard-core --example fake_adb
+      - run: node tests/desktop/windows.mjs target/release/devboard.exe target/debug/examples/fake_adb.exe
+        timeout-minutes: 5
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-failure
+          path: e2e-failure.png
+          if-no-files-found: ignore
+
   release:
     name: Build Native Desktop (${{ matrix.os }})
-    needs: test
+    needs: [test, desktop-windows]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false

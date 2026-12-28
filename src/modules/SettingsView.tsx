@@ -76,7 +76,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div>
           <h1 style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>Impostazioni & Sistema</h1>
           <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            {osInfo ? `${osInfo.os_version} · ${osInfo.arch} · ${osInfo.hostname}` : "Configurazione locale"}
+            DevBoard {__APP_VERSION__} · {osInfo ? `${osInfo.os_version} · ${osInfo.arch} · ${osInfo.hostname}` : "Configurazione locale"}
           </div>
         </div>
         <button type="button" className="btn btn-primary" onClick={handleSave}>

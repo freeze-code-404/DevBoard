@@ -1,5 +1,13 @@
 # Cronologia versioni
 
+## 0.4.1
+
+- La versione è visibile in basso a destra e nelle Impostazioni.
+- Gli arresti anomali vengono registrati in `crash.log`, nella cartella dei dati.
+- Un errore dell'interfaccia mostra un messaggio con "Ricarica" invece di una finestra vuota.
+- La console non mostra più i marcatori interni `[STEP:…]` durante i deploy.
+- Ogni versione viene provata aprendo l'app vera su Windows e installando un APK su un Android emulato.
+
 ## 0.4.0
 
 ### Nuove funzioni

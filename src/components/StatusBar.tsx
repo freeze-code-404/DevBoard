@@ -141,6 +141,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <Languages size={12} />
           <span className="mono">{lang.toUpperCase()}</span>
         </button>
+
+        <button
+          type="button"
+          className="status-item"
+          onClick={() => onNavigate("settings")}
+          title="Versione di DevBoard"
+        >
+          <span className="mono">v{__APP_VERSION__}</span>
+        </button>
       </div>
     </footer>
   );

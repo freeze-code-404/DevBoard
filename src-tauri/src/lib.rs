@@ -738,6 +738,27 @@ fn docker_action(id: String, action: String, tail: Option<usize>) -> Result<Stri
     }
 }
 
+/// The window has no console: without a file, a crash would leave no trace of what happened.
+fn log_panics_to(path: std::path::PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                f,
+                "[{secs}] DevBoard {} {}: {info}\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+        default_hook(info);
+    }));
+}
+
 fn register_global_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
     let shortcuts = app.global_shortcut();
     shortcuts.unregister_all().map_err(|e| e.to_string())?;
@@ -775,6 +796,7 @@ fn toggle_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = AppState::new();
+    log_panics_to(app_state.storage.data_dir.join("crash.log"));
     let runner = app_state.runner.clone();
     let cb_storage = app_state.storage.clone();
 

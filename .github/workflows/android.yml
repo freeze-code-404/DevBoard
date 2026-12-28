@@ -1,0 +1,32 @@
+name: Android (emulator)
+
+# Real adb against a real Android system: installs, inspects and launches an actual APK.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - crates/devboard-core/src/devices.rs
+      - tests/desktop/android.sh
+      - .github/workflows/android.yml
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p devboard-server
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: curl -fsSL -o api-demos.apk https://github.com/appium/android-apidemos/releases/download/v6.0.2/ApiDemos-debug.apk
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          script: bash tests/desktop/android.sh api-demos.apk

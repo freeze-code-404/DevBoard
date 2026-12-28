@@ -172,9 +172,11 @@ export const ConsoleDrawer: React.FC<ConsoleDrawerProps> = ({
   }, []);
 
   const visibleLines = useMemo(() => {
+    // Progress markers meant for the Device Lab stepper, not for people.
+    const readable = lines.filter((l) => !(l.stream === "system" && l.text.startsWith("[STEP:")));
     const q = filter.trim().toLowerCase();
-    if (!q) return lines;
-    return lines.filter((l) => stripAnsi(l.text).toLowerCase().includes(q));
+    if (!q) return readable;
+    return readable.filter((l) => stripAnsi(l.text).toLowerCase().includes(q));
   }, [lines, filter]);
 
   if (!open) return null;

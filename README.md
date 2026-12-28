@@ -4,7 +4,7 @@
 
 Non sostituisce l'IDE: lo affianca e lo apre. Funziona su **Windows** (piattaforma principale), **Linux** e **macOS**.
 
-**Versione attuale: 0.4.0** · [Novità e cronologia versioni](CHANGELOG.md)
+**Versione attuale: 0.4.1** · [Novità e cronologia versioni](CHANGELOG.md)
 
 ![Progetti: stato Git, note e script di avvio](docs/screenshots/progetti.png)
 
@@ -49,7 +49,7 @@ Gli installer li costruisce GitHub Actions:
 
 Gli installer non sono firmati: Windows SmartScreen e macOS mostrano un avviso al primo avvio.
 
-> **Non usare gli installer 0.1.0**: in quella versione l'app desktop si chiude appena si lancia un comando. Il problema è risolto dalla 0.4.0.
+> **Se DevBoard si chiude quando lanci un comando o installi un APK**, stai usando una versione precedente alla 0.4.0. La versione è scritta in basso a destra e nelle Impostazioni; se non la vedi, è una versione vecchia. Installa quella nuova sopra: dati e impostazioni restano.
 
 ### Dal codice sorgente
 
@@ -290,6 +290,7 @@ Da sapere:
 
 - I file **non sono cifrati**. Token GitHub, credenziali e variabili del client HTTP e cronologia appunti sono in chiaro, protetti solo dal tuo account utente.
 - Il **backup** esclude il token GitHub e la cronologia appunti, ma **include** variabili e credenziali del client HTTP: non condividerlo alla leggera.
+- Se l'app si chiude da sola, il motivo è in `crash.log`, nella stessa cartella: allegalo quando segnali un problema.
 - Se un file risulta danneggiato, ne resta una copia con estensione `.json.corrupt`.
 
 ---

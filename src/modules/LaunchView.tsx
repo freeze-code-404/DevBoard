@@ -239,7 +239,7 @@ const GroupsTab: React.FC<LaunchViewProps> = ({
                 <span className="list-item-row">
                   <span className="truncate" style={{ fontWeight: 600 }}>{g.name || "Senza nome"}</span>
                   {up > 0 ? (
-                    <span className="badge badge-success">{up} attivi</span>
+                    <span className="badge badge-success">{up === 1 ? "1 attivo" : `${up} attivi`}</span>
                   ) : (
                     r?.state === "failed" && <span className="badge badge-danger">Errore</span>
                   )}

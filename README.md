@@ -297,7 +297,7 @@ Da sapere:
 
 ## Limiti noti
 
-- **Android**: il flusso di installazione è stato provato con un `adb` simulato, non ancora con un telefono fisico.
+- **Android**: l'installazione è verificata automaticamente su un Android 14 emulato, non ancora su un telefono fisico.
 - **Interfaccia in inglese parziale**: l'opzione *English* traduce soprattutto i nomi dei moduli.
 - **iOS** non è supportato: Device Lab funziona solo con Android.
 - **Progetti annidati**: vengono cercati solo un livello sotto ogni cartella indicata.

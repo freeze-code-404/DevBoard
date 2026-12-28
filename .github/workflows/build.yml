@@ -47,9 +47,13 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: npm ci
       - run: npm install --no-save playwright-core
-      - run: npx tauri build --no-bundle
+      - run: node tests/desktop/make-config.mjs > e2e-config.json
+        shell: bash
+      - run: npx tauri build --no-bundle --config e2e-config.json
       - run: cargo build -p devboard-core --example fake_adb
       - run: node tests/desktop/windows.mjs target/release/devboard.exe target/debug/examples/fake_adb.exe
         timeout-minutes: 5

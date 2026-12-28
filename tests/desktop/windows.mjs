@@ -1,4 +1,4 @@
-// Drives the real desktop app on Windows through the WebView2 debugging port.
+// Drives the real desktop app on Windows through the WebView2 debugging port (see make-config.mjs).
 // The browser mode runs the same Rust code inside a Tokio runtime, so it cannot catch crashes that
 // only happen behind Tauri's IPC: that is how "Run" and "Install" stayed broken until 0.4.0.
 import { spawn, execSync } from "node:child_process";
@@ -34,7 +34,6 @@ const app = spawn(appExe, [], {
     ...process.env,
     DEVBOARD_DATA_DIR: data,
     RUST_BACKTRACE: "1",
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9333",
   },
   stdio: "inherit",
 });
@@ -52,11 +51,22 @@ const alive = (when) => check(`app aperta dopo: ${when}`, exited === null, `usci
 let page;
 try {
   let browser;
+  let reason;
   for (let i = 0; i < 40 && !browser; i++) {
     await sleep(1000);
-    browser = await chromium.connectOverCDP("http://127.0.0.1:9333").catch(() => null);
+    browser = await chromium.connectOverCDP("http://127.0.0.1:9333").catch((e) => {
+      reason = e.message;
+      return null;
+    });
   }
-  if (!browser) throw new Error("WebView2 non raggiungibile");
+  if (!browser) {
+    console.log(
+      execSync(
+        `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='msedgewebview2.exe'\\" | Select-Object -First 2 -ExpandProperty CommandLine"`
+      ).toString()
+    );
+    throw new Error(`WebView2 non raggiungibile: ${reason}`);
+  }
   page = browser.contexts()[0].pages()[0];
   page.setDefaultTimeout(20000);
   const pageErrors = [];

@@ -67,7 +67,12 @@ try {
     );
     throw new Error(`WebView2 non raggiungibile: ${reason}`);
   }
-  page = browser.contexts()[0].pages()[0];
+  // The debugging port answers before the window has loaded its page.
+  for (let i = 0; i < 40 && !page; i++) {
+    page = browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().includes("tauri.localhost"));
+    if (!page) await sleep(500);
+  }
+  if (!page) throw new Error("la finestra non ha caricato l'interfaccia");
   page.setDefaultTimeout(20000);
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(e.message));
